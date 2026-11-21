@@ -1,0 +1,64 @@
+# ============================================================
+# おとへん工房 .gitignore
+# 個人データ・音声・重いエンジン類は配布リポジトリに含めない
+# ============================================================
+
+# 設定ファイル (個人の設定を含むため配布しない)
+otohen_settings.json
+otohen_settings*.json
+
+# 登録した声・参照音声 (個人の声データ)
+vc_refs/
+builtin_refs/
+builtin_refs_src/
+vc_ref.wav
+
+# 出力・作業ファイル
+output/
+work/
+
+# Python 仮想環境
+venv/
+vc_venv/
+.venv/
+
+# ビルド成果物
+*.exe
+_internal/
+dist/
+build/
+build_tmp/
+*.spec
+
+# 外部エンジン・モデル類 (各自の PC で自動取得する方針)
+voicevox_engine_gpu/
+vc_bin/
+*.safetensors
+*.onnx
+*.sf2
+*.pth
+*.pt
+*.bin
+*.ckpt
+
+# 音声・動画ファイル全般 (アイコン otohen.ico のみ例外として含める)
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.aac
+*.mp4
+*.mov
+*.webm
+
+# Python キャッシュ・バックアップ・その他
+__pycache__/
+*.pyc
+*.pyo
+*.bak
+*.bak_*
+*.log
+token.txt
+.DS_Store
+Thumbs.db
