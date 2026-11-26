@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import shutil
+import time
 
 # GUI は UTF-8 で受け取るので、標準出力を UTF-8 に固定する (文字化け防止)
 try:
@@ -45,24 +46,6 @@ def ffmpeg_exe():
         return imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
         return shutil.which("ffmpeg") or "ffmpeg"
-
-
-def fluidsynth_exe():
-    fs_dir = os.path.join(BASE, "assets", "fluidsynth")
-    if os.path.isdir(fs_dir):
-        for root, _dirs, files in os.walk(fs_dir):
-            if "fluidsynth.exe" in files:
-                return os.path.join(root, "fluidsynth.exe")
-    return shutil.which("fluidsynth")
-
-
-def soundfont_path():
-    sf_dir = os.path.join(BASE, "assets", "soundfonts")
-    if os.path.isdir(sf_dir):
-        for f in sorted(os.listdir(sf_dir)):
-            if f.lower().endswith((".sf2", ".sf3")):
-                return os.path.join(sf_dir, f)
-    return None
 
 
 def child_env(extra=None):
@@ -519,6 +502,757 @@ def do_zunda_vc(wav, workdir, outdir, stem_name, fmt, shifts=1,
         done(solo)
 
 
+# ---------- 学習モデル (RVC) 方式 ----------
+# 学習済みモデルは otohen\rvc_models\<名前>\ に置く:
+#   <モデル>.pth / <モデル>.index / model.json
+# model.json の例: {"display": "my_model", "target_f0": 150.0}
+#   target_f0: その声の F0 中央値 (Hz)。キー自動調整の目標になる。
+#   embedder : 任意。学習時と違う embedder のモデルだけ指定する
+#              (既定の contentvec で学習したモデルは指定なし)。
+# 推論は rvc\venv の Python で rvc_infer.py を起動し、Applio に任せる。
+# 承認済みレシピ (手作業変換で合格した条件):
+#   RMVPE / index-rate 0.75 / protect 0.5、音程は F0 実測で自動合わせ
+#   (±12 クランプ)、曲は ボーカル 1.05 / 伴奏 0.85 + リミッタで合成。
+RVC_MODELS_DIR = os.path.join(BASE, "rvc_models")
+RVC_INFER = os.path.join(BASE, "rvc_infer.py")
+
+
+def _rvc_venv_python():
+    cand = os.path.join(os.path.dirname(BASE), "rvc", "venv",
+                        "Scripts", "python.exe")
+    return cand if os.path.exists(cand) else None
+
+
+def list_rvc_models():
+    """rvc_models 内の学習モデル一覧を返す。
+    [{"name", "dir", "pth", "index", "target_f0", "embedder", "gender"}]
+    gender は model.json の "gender" ("female"/"male")。無いモデルは ""。
+    フォルダが無い・モデルが無い環境では空リスト (落とさない)。"""
+    out = []
+    if not os.path.isdir(RVC_MODELS_DIR):
+        return out
+    for name in sorted(os.listdir(RVC_MODELS_DIR)):
+        d = os.path.join(RVC_MODELS_DIR, name)
+        if not os.path.isdir(d):
+            continue
+        try:
+            files = os.listdir(d)
+        except Exception:
+            continue
+        pths = sorted(f for f in files if f.lower().endswith(".pth"))
+        if not pths:
+            continue
+        idxs = sorted(f for f in files if f.lower().endswith(".index"))
+        meta = {}
+        mp = os.path.join(d, "model.json")
+        if os.path.exists(mp):
+            try:
+                meta = json.load(open(mp, encoding="utf-8-sig"))
+            except Exception:
+                meta = {}
+        tf0 = meta.get("target_f0")
+        try:
+            tf0 = float(tf0) if tf0 else None
+        except Exception:
+            tf0 = None
+        out.append({"name": name, "dir": d,
+                    "pth": os.path.join(d, pths[0]),
+                    "index": os.path.join(d, idxs[0]) if idxs else "",
+                    "target_f0": tf0,
+                    "embedder": str(meta.get("embedder") or ""),
+                    "gender": str(meta.get("gender") or "")})
+    return out
+
+
+def _rvc_shift(source_wav, target_f0, fallback_key):
+    """RVC 用のキー自動調整: 変換元の F0 中央値とモデルの目標 F0 から
+    半音シフトを決める (_shift_from_f0 が ±12 にクランプする)。
+    目標が無い・測れない場合は fallback_key (手動キー) で続行する。"""
+    if not target_f0:
+        return fallback_key
+    src_hz = measure_f0_median(source_wav)
+    if not src_hz:
+        status("キーの自動調整はできませんでした（そのまま変換します）")
+        return fallback_key
+    status(f"声の高さを測りました（元の歌声 約{src_hz:.0f}Hz"
+           f"／目標の声 約{target_f0:.0f}Hz）")
+    shift = _shift_from_f0(src_hz, target_f0)
+    status(f"キー調整 {_shift_disp(shift)}（声に合わせました）")
+    return shift
+
+
+def _rvc_key_plan(source_wav, target_f0, fallback_key):
+    """RVC 歌唱経路専用のキー自動調整 (キー変更対応)。
+
+    必要シフト |S| <= 12 の間は従来通り (ボーカルだけを S シフトし、
+    伴奏は無加工)。|S| > 12 の場合はボーカルを S 全量シフトし、
+    伴奏を残差だけ移調してボーカルと伴奏のキーを一致させる
+    (例: S=-17 なら声 -17 / 伴奏 -5)。RVC の pitch 指定は ±12 を
+    超えても効くことを実測で確認済み (2026-11-26)。
+
+    戻り値: (infer_pitch, accomp_shift)
+      accomp_shift: 伴奏の移調量 (半音、-6..+6)。0 でない場合、
+      呼び出し側は伴奏をその分だけ移調してから合成すること。
+    目標が無い・測れない場合は従来動作 (fallback_key, 0) を返す。
+    TTS 読み上げはこの関数を使わず _rvc_shift のまま (対象外)。"""
+    if not target_f0:
+        return fallback_key, 0
+    src_hz = measure_f0_median(source_wav)
+    if not src_hz:
+        status("キーの自動調整はできませんでした（そのまま変換します）")
+        return fallback_key, 0
+    status(f"声の高さを測りました（元の歌声 約{src_hz:.0f}Hz"
+           f"／目標の声 約{target_f0:.0f}Hz）")
+    total = int(round(12.0 * math.log2(target_f0 / src_hz)))
+    if abs(total) <= 12:
+        status(f"キー調整 {_shift_disp(total)}（声に合わせました）")
+        return total, 0
+    # 伴奏の移調量: 声のシフトからオクターブ単位を除いた残差 (-6..+6)
+    octaves = int(round(total / 12.0))
+    accomp_shift = total - 12 * octaves
+    status(f"キー変更しました：声 {_shift_disp(total)}"
+           f" / 伴奏 {_shift_disp(accomp_shift)}"
+           "（声の音域に合わせて曲全体のキーを変えました）")
+    return total, accomp_shift
+
+
+def _transpose_accomp(accomp_wav, workdir, semis):
+    """伴奏をテンポを変えずに移調する (ffmpeg rubberband)。
+    移調後の長さが元の長さとほぼ同じことを確認する。
+    失敗したら例外を投げる (呼び出し側で従来動作にフォールバック)。"""
+    out = os.path.join(workdir, "accomp_keyshift.wav")
+    factor = 2.0 ** (semis / 12.0)
+    r = run([ffmpeg_exe(), "-y", "-v", "error", "-i", accomp_wav,
+             "-af", f"rubberband=pitch={factor:.6f}",
+             "-ac", "2", "-ar", "44100", out])
+    if r.returncode != 0 or not os.path.exists(out):
+        raise RuntimeError("伴奏の移調に失敗しました: " +
+                           (r.stderr or "")[-300:])
+    d0 = _wav_duration(accomp_wav)
+    d1 = _wav_duration(out)
+    if d0 > 0 and d1 > 0 and abs(d1 - d0) > 0.2:
+        raise RuntimeError("伴奏の移調で長さが変わってしまいました")
+    return out
+
+
+def run_rvc_infer(source_wav, workdir, model, pitch, p_start=40, p_end=85):
+    """rvc\\venv の Python で rvc_infer.py を起動し、Applio で推論する。
+    変換後 WAV のパスを返す。"""
+    py = _rvc_venv_python()
+    if not py:
+        raise RuntimeError("学習モデル変換の準備ができていません"
+                           "（RVC の実行環境が見つかりません）")
+    if not os.path.exists(RVC_INFER):
+        raise RuntimeError("学習モデル変換の部品が見つかりません")
+    if not os.path.exists(source_wav):
+        raise RuntimeError("変換する歌声が見つかりません")
+    out_wav = os.path.join(workdir, "rvc_converted.wav")
+    if os.path.exists(out_wav):
+        try:
+            os.remove(out_wav)
+        except Exception:
+            pass
+    cmd = [py, RVC_INFER,
+           "--input", source_wav, "--output", out_wav,
+           "--pth", model["pth"], "--index", model["index"],
+           "--pitch", str(int(pitch)),
+           "--index-rate", "0.75", "--protect", "0.5",
+           "--f0-method", "rmvpe"]
+    if model.get("embedder"):
+        cmd += ["--embedder", model["embedder"]]
+    status("学習モデルで声を変換しています…（少し時間がかかります）")
+    progress(p_start)
+    dur = _wav_duration(source_wav)
+    est = max(45.0, dur * 0.5 + 35.0) if dur > 0 else 150.0
+    started = time.time()
+    log_path = os.path.join(workdir, "rvc_run_log.txt")
+    with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+        proc = subprocess.Popen(
+            cmd, stdout=lf, stderr=subprocess.STDOUT,
+            env=child_env(),
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        while proc.poll() is None:
+            time.sleep(3)
+            frac = min(0.95, (time.time() - started) / est)
+            progress(p_start + (p_end - p_start) * frac)
+    if proc.returncode != 0 or not os.path.exists(out_wav):
+        tail = ""
+        try:
+            tail = open(log_path, encoding="utf-8",
+                        errors="replace").read()[-400:]
+        except Exception:
+            pass
+        raise RuntimeError("学習モデルでの変換に失敗しました: " + tail)
+    progress(p_end)
+    return out_wav
+
+
+# ---------- RVC ボーカルの自動音量合わせ ----------
+# 学習素材の音量が小さいモデルでは、変換後のボーカルが
+# そのまま小さく出て伴奏に埋もれてしまう (実測で -28 LUFS まで
+# 小さい例があった)。
+# ミックス前にボーカルのラウドネスを測り、目標 (-15 LUFS: 健全な
+# モデルの実測水準) から大きく外れている時だけレベルを整える。
+# 目標付近のモデル (実測 -15 LUFS 前後) は無加工で通し、
+# 手作業で合格した音を変えない。測定・加工に失敗した場合は元の
+# ファイルのまま続行し、変換処理自体は止めない。
+# ゲインの適用は「測定値から計算した固定ゲイン + alimiter (ピーク
+# 制限)」のみ。loudnorm は測定専用とし、音声本体には適用しない
+# (ダイナミック処理で音が潰れる・ポンピングするため。手作業修正で
+# loudnorm を使った際に「音が潰れてる」との指摘があった)。
+
+RVC_VOCAL_TARGET_LUFS = -15.0
+RVC_VOCAL_TOLERANCE_DB = 1.0
+RVC_VOCAL_TRUE_PEAK_DB = -1.0
+
+
+def _measure_loudness(path):
+    """ffmpeg loudnorm で (integrated LUFS, true peak dB) を測る。
+    測れなければ None を返す。"""
+    ff = ffmpeg_exe()
+    r = run([ff, "-v", "info", "-i", path,
+             "-af", "loudnorm=print_format=json",
+             "-f", "null", os.devnull])
+    blocks = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", r.stderr or "")
+    if not blocks:
+        return None
+    try:
+        d = json.loads(blocks[-1])
+        return float(d["input_i"]), float(d["input_tp"])
+    except Exception:
+        return None
+
+
+def level_rvc_vocal(converted_wav, workdir):
+    """RVC 変換後ボーカルの音量を目標ラウドネスに自動で合わせる。
+    目標の許容範囲内なら元のファイルをそのまま返す。
+    適用するのは測定値から計算した固定ゲインのみで、ピークの
+    天井は alimiter (limit = -1.0 dB 相当) で守る。固定ゲインなので
+    音の dynamics は変わらない (ピークが天井を超える瞬間だけ
+    リミッタが働く)。"""
+    try:
+        meas = _measure_loudness(converted_wav)
+        if meas is None:
+            return converted_wav
+        in_i, in_tp = meas
+        gain = RVC_VOCAL_TARGET_LUFS - in_i
+        if abs(gain) < RVC_VOCAL_TOLERANCE_DB:
+            return converted_wav
+        # 異常な測定値で暴走しないようゲインに上限を設ける
+        gain = max(-24.0, min(24.0, gain))
+        out_wav = os.path.join(workdir, "rvc_vocal_leveled.wav")
+        ff = ffmpeg_exe()
+        limit = 10 ** (RVC_VOCAL_TRUE_PEAK_DB / 20.0)
+        # level=false: alimiter の自動メイクアップゲインを切り、
+        # 純粋なピーク制限だけにする (効くのは計算した固定ゲインのみ)
+        filt = f"volume={gain:.2f}dB,alimiter=limit={limit:.4f}:level=false"
+        r = run([ff, "-y", "-v", "error", "-i", converted_wav,
+                 "-af", filt, "-ac", "2", "-ar", "44100", out_wav])
+        if r.returncode != 0 or not os.path.exists(out_wav):
+            return converted_wav
+        after = _measure_loudness(out_wav)
+        if after:
+            status(f"声の音量を自動で整えました"
+                   f"（{in_i:.1f} → {after[0]:.1f} LUFS）")
+        return out_wav
+    except Exception:
+        return converted_wav
+
+
+def finish_rvc(converted_wav, accomp_wav, out_mix, out_solo, workdir):
+    """RVC 方式の仕上げ: ミックス前にボーカルの音量を自動で整え
+    (level_rvc_vocal)、承認済みレシピのまま、ボーカル 1.05 /
+    伴奏 0.85 で合成しリミッタをかける。"""
+    ff = ffmpeg_exe()
+    converted_wav = level_rvc_vocal(converted_wav, workdir)
+    encode_audio(converted_wav, out_solo)
+    if accomp_wav and os.path.exists(accomp_wav):
+        status("伴奏と合成しています…")
+        tmp = os.path.join(workdir, "rvc_mix.wav")
+        r = run([ff, "-y", "-v", "error", "-i", converted_wav,
+                 "-i", accomp_wav,
+                 "-filter_complex",
+                 "[0:a]volume=1.05[v];[1:a]volume=0.85[a];"
+                 "[v][a]amix=inputs=2:duration=first:normalize=0,"
+                 "alimiter=limit=0.95[out]",
+                 "-map", "[out]", "-ac", "2", "-ar", "44100", tmp])
+        if r.returncode != 0 or not os.path.exists(tmp):
+            raise RuntimeError("合成に失敗しました: " +
+                               (r.stderr or "")[-300:])
+        encode_audio(tmp, out_mix)
+    else:
+        encode_audio(converted_wav, out_mix)
+    return out_mix, out_solo
+
+
+def do_zunda_rvc(wav, workdir, outdir, stem_name, fmt, shifts=1,
+                 fingerprint="", vc_source="song", key_shift=0,
+                 preview_sec=0, vc_trim=1, vc_clean=0, vc_keyauto=0,
+                 rvc_model=""):
+    """歌わせる (学習モデル RVC 方式): Demucs 分離 → RVC 推論 → 合成。
+    vc_source="song": 元の曲を分離してボーカルだけ変換し伴奏と合成。
+    vc_source="own": 自分の歌声の録音をそのまま変換 (分離なし)。
+    vc_keyauto: 1 ならモデルの目標 F0 に音程を自動で合わせる。
+    preview_sec>0: 冒頭だけ変換する試聴用 (作業フォルダを分ける)。"""
+    models = list_rvc_models()
+    if not models:
+        raise RuntimeError("学習モデルが見つかりません"
+                           "（rvc_models フォルダにモデルが入っていません）")
+    model = next((m for m in models if m["name"] == rvc_model),
+                 models[0])
+    disp = model["name"]
+    name = safe_stem(disp)
+    suffix = "_プレビュー" if preview_sec > 0 else ""
+    out = os.path.join(outdir, f"{stem_name}_{name}{suffix}.{fmt}")
+    solo = os.path.join(outdir, f"{stem_name}_{name}ボーカル{suffix}.{fmt}")
+    if preview_sec > 0:
+        pv = os.path.join(workdir, "rvc_preview")
+        os.makedirs(pv, exist_ok=True)
+        seg = os.path.join(pv, "input.wav")
+        r = run([ffmpeg_exe(), "-y", "-v", "error", "-i", wav,
+                 "-t", str(preview_sec), "-ac", "2", "-ar", "44100", seg])
+        if r.returncode != 0 or not os.path.exists(seg):
+            raise RuntimeError("試聴用の冒頭を取り出せませんでした")
+        wav = seg
+        workdir = pv
+        fingerprint = ""
+    if vc_source == "own":
+        status(f"自分の歌声を{disp}の声に変換します…")
+        progress(10)
+        if vc_trim:
+            wav = trim_silence_edges(wav, workdir)
+        if vc_clean:
+            wav = clean_recording(wav, workdir)
+        if vc_keyauto:
+            try:
+                shift, _acc = _rvc_key_plan(wav, model["target_f0"],
+                                            key_shift)
+            except Exception:
+                shift = _rvc_shift(wav, model["target_f0"], key_shift)
+        else:
+            shift = key_shift
+        converted = run_rvc_infer(wav, workdir, model, shift,
+                                  p_start=15, p_end=85)
+        accomp = None
+    else:
+        status("まず声と音楽を分けます…")
+        progress(10)
+        vocals, accomp = separate_stems(wav, workdir, shifts, fingerprint)
+        if not os.path.exists(vocals) or not os.path.exists(accomp):
+            raise RuntimeError("分離結果が見つかりませんでした")
+        progress(35)
+        shift, acc_shift = key_shift, 0
+        if vc_keyauto:
+            try:
+                shift, acc_shift = _rvc_key_plan(
+                    vocals, model["target_f0"], key_shift)
+            except Exception:
+                shift, acc_shift = _rvc_shift(
+                    vocals, model["target_f0"], key_shift), 0
+            if acc_shift:
+                # 伴奏の移調を先に試し、失敗したら従来動作
+                # (±12 クランプ＋伴奏無加工) にフォールバックする
+                try:
+                    accomp = _transpose_accomp(accomp, workdir,
+                                                acc_shift)
+                except Exception:
+                    status("伴奏の移調ができなかったので、"
+                           "通常のキー調整で変換します")
+                    shift = max(-12, min(12, shift))
+                    acc_shift = 0
+        converted = run_rvc_infer(vocals, workdir, model, shift,
+                                  p_start=40, p_end=85)
+    progress(88)
+    finish_rvc(converted, accomp, out, solo, workdir)
+    progress(100)
+    done(out)
+    if preview_sec <= 0:
+        done(solo)
+
+
+# ---------------- テキスト読み上げ (学習モデル RVC) ----------------
+
+def _split_tts_text(text, limit=100):
+    """読み上げ用に文章を文節へ分ける。句読点と改行で切り、
+    長い文は「、」の位置で割る (VOICEVOX が安定する長さにする)。"""
+    sents = []
+    buf = ""
+    for ch in text:
+        if ch == "\n":
+            if buf.strip():
+                sents.append(buf)
+            buf = ""
+            continue
+        buf += ch
+        if ch in "。！？!?":
+            sents.append(buf)
+            buf = ""
+    if buf.strip():
+        sents.append(buf)
+    out = []
+    for s in sents:
+        s = s.strip()
+        while len(s) > limit:
+            cut = s.rfind("、", 0, limit)
+            if cut < 10:
+                out.append(s[:limit])
+                s = s[limit:]
+            else:
+                out.append(s[:cut + 1])
+                s = s[cut + 1:]
+            s = s.lstrip()
+        if s:
+            out.append(s)
+    return [s for s in out if s.strip()]
+
+
+def _vv_synth_to_file(text, out_wav, speaker=13):
+    """VOICEVOX の読み上げ合成 (audio_query → synthesis) で WAV を作る。
+    ベース音声は呼び出し側がモデルの性別に合わせて選ぶ
+    (女性モデル→四国めたん speaker=2 / 男性モデル・性別なし→
+    青山龍星 speaker=13)。2026-11-22 の滑舌切り分け比較で
+    男性ベースが一番良いと判定されたのが青山龍星の根拠
+    (音程は F0 実測で目標へ自動合わせするので、低い男性声を
+    ベースにした方が変換の負担が小さい)。"""
+    import urllib.parse
+    import zunda
+    q = zunda._http("POST", "/audio_query?text="
+                    + urllib.parse.quote(text) + f"&speaker={speaker}")
+    if not isinstance(q, dict):
+        raise RuntimeError("VOICEVOX の読み上げ準備に失敗しました")
+    data = zunda._http("POST", f"/synthesis?speaker={speaker}", data=q)
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 100:
+        raise RuntimeError("VOICEVOX の読み上げ合成に失敗しました")
+    with open(out_wav, "wb") as f:
+        f.write(bytes(data))
+
+
+def _join_tts_wavs(seg_wavs, out_wav, workdir):
+    """文節ごとの WAV を 0.35 秒の間を空けてつなぎ、44.1kHz
+    ステレオにそろえる (RVC 推論の入力形式を歌声変換と揃える)。"""
+    import wave
+    frames = []
+    params = None
+    for p in seg_wavs:
+        with wave.open(p, "rb") as w:
+            prm = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+            if params is None:
+                params = prm
+            elif prm != params:
+                raise RuntimeError("読み上げ音声の形式がそろいませんでした")
+            frames.append(w.readframes(w.getnframes()))
+    nch, sw, rate = params
+    silence = b"\x00" * (int(rate * 0.35) * nch * sw)
+    raw = os.path.join(workdir, "tts_joined_raw.wav")
+    with wave.open(raw, "wb") as w:
+        w.setnchannels(nch)
+        w.setsampwidth(sw)
+        w.setframerate(rate)
+        for i, fr in enumerate(frames):
+            if i:
+                w.writeframes(silence)
+            w.writeframes(fr)
+    r = run([ffmpeg_exe(), "-y", "-v", "error", "-i", raw,
+             "-ac", "2", "-ar", "44100", out_wav])
+    if r.returncode != 0 or not os.path.exists(out_wav):
+        raise RuntimeError("読み上げ音声の連結に失敗しました: "
+                           + (r.stderr or "")[-300:])
+
+
+def do_tts_rvc(args):
+    """テキスト読み上げ (学習モデル RVC 方式):
+    文章 → VOICEVOX 合成 → 音程をモデルの目標 F0 に自動で合わせ →
+    RVC 変換 → output に保存する。"""
+    models = list_rvc_models()
+    if not models:
+        raise RuntimeError("学習モデルが見つかりません"
+                           "（rvc_models フォルダにモデルが入っていません）")
+    model = next((m for m in models if m["name"] == args.rvc_model),
+                 models[0])
+    if not args.tts_text_file or not os.path.exists(args.tts_text_file):
+        raise RuntimeError("読み上げる文章が見つかりません")
+    text = open(args.tts_text_file, encoding="utf-8").read().strip()
+    if not text:
+        raise RuntimeError("読み上げる文章が空です")
+    workdir = os.path.join(BASE, "work", "tts_rvc")
+    os.makedirs(workdir, exist_ok=True)
+    import zunda
+    status("読み上げの声を作っています…")
+    progress(5)
+    zunda.ensure_engine()
+    chunks = _split_tts_text(text)
+    if not chunks:
+        raise RuntimeError("読み上げる文章が空です")
+    # 読み上げの土台の声はモデルの性別 (model.json の gender) に
+    # 合わせる: 女性モデル→四国めたん (2)、男性モデル→青山龍星 (13)。
+    # gender が無いモデルは v1.3.0 までの挙動
+    # (青山龍星) をそのまま維持する。
+    speaker = 2 if model.get("gender") == "female" else 13
+    seg_wavs = []
+    for i, ch in enumerate(chunks):
+        seg = os.path.join(workdir, f"tts_seg{i}.wav")
+        _vv_synth_to_file(ch, seg, speaker=speaker)
+        seg_wavs.append(seg)
+        progress(5 + int(25 * (i + 1) / len(chunks)))
+    voice = os.path.join(workdir, "tts_voice.wav")
+    _join_tts_wavs(seg_wavs, voice, workdir)
+    progress(32)
+    shift = _rvc_shift(voice, model["target_f0"], 0)
+    converted = run_rvc_infer(voice, workdir, model, shift,
+                              p_start=40, p_end=90)
+    progress(95)
+    head = safe_stem(re.sub(r"\s+", " ", text)[:12].strip())
+    base_name = f"{safe_stem(model['name'])}_読み上げ_{head}"
+    out = os.path.join(args.outdir, f"{base_name}.{args.format}")
+    n = 2
+    while os.path.exists(out):
+        out = os.path.join(args.outdir,
+                           f"{base_name}_{n}.{args.format}")
+        n += 1
+    encode_audio(converted, out)
+    progress(100)
+    done(out)
+
+
+# ---------------- モデルの学習 (RVC) ----------------
+# アプリから Applio をヘッドレスで回す学習パイプライン。手順と条件は
+# 2026-11-21 の手動学習で検証済みのものと同じ:
+#   素材クリーニング (無音圧縮 + レベル整え) → core.py preprocess →
+#   extract (rmvpe / contentvec) → train (40k / HiFi-GAN / batch 6)
+#   → 最終 .pth と .index を rvc_models\<名前> に配置する。
+# 埋め込みは contentvec 固定 (jp 実験の japanese-hubert は使わない)。
+RVC_APPLIO_DIR = os.path.join(os.path.dirname(BASE), "rvc", "Applio")
+RVC_DATASET_DIR = os.path.join(os.path.dirname(BASE), "rvc", "dataset_app")
+TRAIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+
+
+def _clean_dataset_audio(src_wav, dst_wav):
+    """学習素材のクリーニング: 無音区間を圧縮し、レベルをそろえる。
+    効果が確認できた方法の踏襲 (VAD しきい値は
+    ピーク-42dB を -60〜-38 にクランプ、0.4秒以下の間はつなぐ、
+    前後 0.12 秒のパディング、0.6 秒未満の断片は捨てる)。
+    声の部分が 10 秒未満しか取れなければ None を返す。"""
+    import numpy as np
+    import soundfile as sf
+    y, sr = sf.read(src_wav, dtype="float32", always_2d=False)
+    if y.ndim > 1:
+        y = y.mean(axis=1)
+    if len(y) < sr:
+        return None
+    peak = float(np.max(np.abs(y))) if len(y) else 0.0
+    if peak <= 1e-6:
+        return None
+    frame = max(1, int(sr * 0.02))  # 20ms フレーム
+    n = len(y) // frame
+    if n < 10:
+        return None
+    frames = y[:n * frame].reshape(n, frame)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    db = 20.0 * np.log10(rms + 1e-9)
+    peak_db = 20.0 * math.log10(peak + 1e-9)
+    thr = max(-60.0, min(-38.0, peak_db - 42.0))
+    voiced = db > thr
+    segs = []
+    start = None
+    for i, v in enumerate(voiced):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            segs.append([start, i])
+            start = None
+    if start is not None:
+        segs.append([start, n])
+    if not segs:
+        return None
+    gap_frames = int(0.4 * sr / frame)
+    pad_frames = int(0.12 * sr / frame)
+    min_frames = int(0.6 * sr / frame)
+    merged = [segs[0]]
+    for s in segs[1:]:
+        if s[0] - merged[-1][1] <= gap_frames:
+            merged[-1][1] = s[1]
+        else:
+            merged.append(s)
+    kept = []
+    for s, e in merged:
+        if e - s < min_frames:
+            continue
+        kept.append((max(0, (s - pad_frames) * frame),
+                     min(len(y), (e + pad_frames) * frame)))
+    if not kept:
+        return None
+    total = sum(e - s for s, e in kept) / sr
+    if total < 10.0:
+        return None
+    out = np.concatenate([y[s:e] for s, e in kept])
+    pk = float(np.max(np.abs(out))) if len(out) else 0.0
+    if pk > 1e-6:
+        out = out * (10 ** (-1.0 / 20.0) / pk)  # ピークを -1dB にそろえる
+    sf.write(dst_wav, out.astype(np.float32), sr, subtype="PCM_16")
+    return total
+
+
+def _run_applio_stage(py, argv, log_path, status_text,
+                      p_start, p_end, epoch_total=None):
+    """Applio の core.py サブコマンドを1つ実行する (cwd=Applio)。
+    epoch_total があれば学習ログの epoch=N を拾って進捗を出す。
+    失敗したらログ末尾つきで RuntimeError。"""
+    status(status_text)
+    progress(p_start)
+    with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+        proc = subprocess.Popen(
+            [py] + argv, cwd=RVC_APPLIO_DIR, stdout=lf,
+            stderr=subprocess.STDOUT, env=child_env(),
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        seen = 0
+        while proc.poll() is None:
+            time.sleep(3)
+            if epoch_total:
+                try:
+                    with open(log_path, encoding="utf-8",
+                              errors="replace") as f:
+                        f.seek(seen)
+                        chunk = f.read()
+                        seen = f.tell()
+                    hits = re.findall(r"epoch=(\d+)", chunk)
+                    if hits:
+                        ep = int(hits[-1])
+                        frac = min(1.0, ep / float(epoch_total))
+                        progress(p_start + (p_end - p_start) * frac)
+                except Exception:
+                    pass
+    if proc.returncode != 0:
+        tail = ""
+        try:
+            tail = open(log_path, encoding="utf-8",
+                        errors="replace").read()[-400:]
+        except Exception:
+            pass
+        raise RuntimeError("学習に失敗しました: " + tail)
+    progress(p_end)
+
+
+def do_train_rvc(args):
+    """モデルの学習: 素材 → クリーニング → Applio 前処理/抽出/学習 →
+    rvc_models へ配置 (model.json に target_f0 と gender を記録)。
+    学習条件は検証済みのレシピ固定
+    (40k / HiFi-GAN / batch 6 / rmvpe / contentvec)。"""
+    name = (args.train_name or "").strip()
+    if not TRAIN_NAME_RE.match(name):
+        raise RuntimeError(
+            "モデル名は英数字と _ - で、40文字までにしてください")
+    gender = args.train_gender \
+        if args.train_gender in ("female", "male") else "female"
+    try:
+        epochs = int(args.train_epochs)
+    except Exception:
+        epochs = 150
+    epochs = max(10, min(300, epochs))
+    py = _rvc_venv_python()
+    core = os.path.join(RVC_APPLIO_DIR, "core.py")
+    if not py or not os.path.exists(core):
+        raise RuntimeError(
+            "学習の実行環境が見つかりません（この PC では学習できません）")
+    if not args.input or not os.path.exists(args.input):
+        raise RuntimeError("学習素材のファイルが見つかりません")
+    logs_dir = os.path.join(RVC_APPLIO_DIR, "logs", name)
+    out_model_dir = os.path.join(RVC_MODELS_DIR, name)
+    dataset_dir = os.path.join(RVC_DATASET_DIR, name)
+    exists = os.path.isdir(logs_dir) or os.path.isdir(out_model_dir)
+    if exists and not args.train_overwrite:
+        raise RuntimeError(
+            f"「{name}」という名前のモデルがもうあります。"
+            "別の名前を付けてください")
+    workdir = os.path.join(BASE, "work", "train_" + name)
+    os.makedirs(workdir, exist_ok=True)
+    if exists:
+        status("同じ名前の古いモデルを消してから学習します…")
+        for d in (logs_dir, out_model_dir):
+            if os.path.isdir(d):
+                shutil.rmtree(d, ignore_errors=True)
+    # 1) 素材のクリーニング
+    status("素材を整えています…")
+    progress(2)
+    raw_wav = os.path.join(workdir, "train_src.wav")
+    r = run([ffmpeg_exe(), "-y", "-v", "error", "-i", args.input,
+             "-vn", "-ac", "1", "-ar", "40000", raw_wav])
+    if r.returncode != 0 or not os.path.exists(raw_wav):
+        raise RuntimeError("素材の音声を取り出せませんでした: "
+                           + (r.stderr or "")[-300:])
+    if os.path.isdir(dataset_dir):
+        shutil.rmtree(dataset_dir, ignore_errors=True)
+    os.makedirs(dataset_dir, exist_ok=True)
+    cleaned = os.path.join(dataset_dir, f"{name}_src.wav")
+    kept_sec = _clean_dataset_audio(raw_wav, cleaned)
+    if kept_sec is None:
+        raise RuntimeError(
+            "素材から声の部分をうまく取り出せませんでした"
+            "（無音が多い・短すぎる可能性があります）")
+    src_sec = _wav_duration(raw_wav)
+    status(f"素材を整えました（{src_sec / 60:.0f}分 → "
+           f"声の部分 {kept_sec / 60:.1f}分）")
+    progress(5)
+    log_path = os.path.join(workdir, "train_log.txt")
+    # 2) 前処理 (Applio が素材を学習用に切り分ける)
+    _run_applio_stage(
+        py, ["core.py", "preprocess", "--model-name", name,
+             "--dataset-path", dataset_dir, "--sample-rate", "40000",
+             "--cpu-cores", "4"],
+        log_path, "素材を学習用に切り分けています…", 5, 10)
+    # 3) 特徴抽出 (F0 と埋め込み)
+    _run_applio_stage(
+        py, ["core.py", "extract", "--model-name", name,
+             "--f0-method", "rmvpe", "--gpu", "0",
+             "--sample-rate", "40000",
+             "--embedder-model", "contentvec"],
+        log_path, "声の特徴を抽出しています…", 10, 20)
+    # 4) 学習本体
+    _run_applio_stage(
+        py, ["core.py", "train", "--model-name", name,
+             "--save-every-epoch", "10", "--total-epoch", str(epochs),
+             "--sample-rate", "40000", "--batch-size", "6",
+             "--gpu", "0", "--save-every-weights"],
+        log_path, "学習中…（時間がかかります）", 20, 95,
+        epoch_total=epochs)
+    # 5) できたモデルを rvc_models に配置する
+    status("できたモデルを置いています…")
+    progress(96)
+    files = os.listdir(logs_dir) if os.path.isdir(logs_dir) else []
+    pths = []
+    for f in files:
+        m = re.match(re.escape(name) + r"_(\d+)e_(\d+)s\.pth$", f)
+        if m:
+            pths.append((int(m.group(1)), os.path.join(logs_dir, f)))
+    idxs = sorted(f for f in files if f.lower().endswith(".index"))
+    if not pths or not idxs:
+        raise RuntimeError("学習結果のファイルが見つかりませんでした")
+    pths.sort()
+    src_pth = pths[-1][1]
+    src_idx = os.path.join(logs_dir, idxs[0])
+    f0 = measure_f0_median(cleaned)
+    os.makedirs(out_model_dir, exist_ok=True)
+    dst_pth = os.path.join(out_model_dir, os.path.basename(src_pth))
+    dst_idx = os.path.join(out_model_dir, os.path.basename(src_idx))
+    shutil.copyfile(src_pth, dst_pth)
+    shutil.copyfile(src_idx, dst_idx)
+    meta = {"display": name, "gender": gender}
+    if f0:
+        meta["target_f0"] = round(float(f0), 1)
+    with open(os.path.join(out_model_dir, "model.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    # 学習チェックポイント (G_*/D_*) は1つ数百MBあるので片付ける
+    try:
+        for f in os.listdir(logs_dir):
+            if re.match(r"^[GD]_\d+\.pth$", f):
+                os.remove(os.path.join(logs_dir, f))
+    except Exception:
+        pass
+    progress(100)
+    status(f"モデル「{name}」ができました")
+    done(dst_pth)
+
+
 def do_vc_compare(wav, workdir, outdir, stem_name, fmt, args):
     """声の聴き比べ: 冒頭30秒を複数の声で順番に変換し、声ごとに
     <stem>_<声の名前>_聴き比べ.<fmt> を作って DONE を返す。
@@ -623,163 +1357,6 @@ def do_separate(wav, workdir, outdir, stem_name, fmt, shifts=1,
         done(p)
 
 
-# 採譜の細かさ: (onset_threshold, frame_threshold, minimum_note_length_ms)
-SENSITIVITY = {
-    "few": (0.6, 0.4, 200.0),      # 少なめ: はっきりした音だけ
-    "normal": (0.5, 0.3, 127.7),   # ふつう (Basic Pitch 既定)
-    "many": (0.35, 0.2, 80.0),     # 多め: 小さい音も拾う
-}
-
-
-def transcribe(wav, sensitivity="normal"):
-    """Basic Pitch で採譜して PrettyMIDI を返す。"""
-    status("音を読み取って楽譜データにしています…")
-    progress(25)
-    from basic_pitch.inference import predict
-    from basic_pitch import ICASSP_2022_MODEL_PATH
-    onset, frame, min_len = SENSITIVITY.get(sensitivity,
-                                            SENSITIVITY["normal"])
-    _out, midi_data, _notes = predict(
-        wav, ICASSP_2022_MODEL_PATH,
-        onset_threshold=onset, frame_threshold=frame,
-        minimum_note_length=min_len)
-    progress(60)
-    return midi_data
-
-
-def adjust_midi(pm, tempo_pct, key_shift):
-    """テンポ (%) とキー (半音) を MIDI に適用する。"""
-    if key_shift:
-        for inst in pm.instruments:
-            if inst.is_drum:
-                continue
-            for n in inst.notes:
-                n.pitch = max(0, min(127, n.pitch + key_shift))
-    if tempo_pct != 100:
-        factor = 100.0 / float(tempo_pct)
-        for inst in pm.instruments:
-            for n in inst.notes:
-                n.start *= factor
-                n.end *= factor
-            for cc in getattr(inst, "control_changes", []):
-                cc.time *= factor
-        for ts in pm.time_signature_changes:
-            ts.time *= factor
-    return pm
-
-
-# GM プログラム番号: 名称 -> program
-TONES = {
-    "grand_piano": 0,     # グランドピアノ
-    "bright_piano": 1,    # ブライトピアノ
-    "e_piano": 4,         # エレキピアノ
-    "harpsichord": 6,     # チェンバロ
-    "music_box": 10,      # オルゴール
-    "nylon_guitar": 24,   # ナイロンギター
-    "steel_guitar": 25,   # スチールギター
-    "jazz_guitar": 26,    # ジャズギター
-    "clean_guitar": 27,   # クリーンエレキ
-    "muted_guitar": 28,   # ミュートギター
-}
-
-
-def render_with_tone(pm, tone_key, workdir, out_wav):
-    """MIDI の全ノートを指定楽器 (GM program) で鳴らし WAV 化する。"""
-    import pretty_midi
-    program = TONES.get(tone_key, 0)
-    new_pm = pretty_midi.PrettyMIDI(initial_tempo=120)
-    inst = pretty_midi.Instrument(program=program)
-    for src_inst in pm.instruments:
-        for n in src_inst.notes:
-            inst.notes.append(pretty_midi.Note(
-                velocity=n.velocity, pitch=n.pitch,
-                start=n.start, end=n.end))
-    inst.notes.sort(key=lambda n: n.start)
-    new_pm.instruments.append(inst)
-    mid_path = os.path.join(workdir, "render.mid")
-    new_pm.write(mid_path)
-
-    fs = fluidsynth_exe()
-    sf = soundfont_path()
-    if not fs or not sf:
-        raise RuntimeError("音源 (FluidSynth / SoundFont) が見つかりません")
-    status("楽器の音で再生しています…")
-    progress(80)
-    r = run([fs, "-ni", "-g", "1.0", "-r", "44100", sf, mid_path,
-             "-F", out_wav])
-    if r.returncode != 0 or not os.path.exists(out_wav):
-        raise RuntimeError("音源化に失敗しました: " + (r.stderr or "")[-300:])
-    return out_wav
-
-
-def do_convert(wav, workdir, outdir, stem_name, args, want_score):
-    pm = transcribe(wav, args.sensitivity)
-    # 設定変更時の再レンダリング用に、未調整の採譜結果をキャッシュ
-    cache_mid = os.path.join(workdir, "cache.mid")
-    try:
-        pm.write(cache_mid)
-        print(f"CACHED {cache_mid}", flush=True)
-    except Exception:
-        pass
-    pm = adjust_midi(pm, args.tempo, args.key)
-    suffix = {"piano": "_ピアノ", "guitar": "_ギター"}.get(args.mode, "")
-    mid_out = os.path.join(outdir, f"{stem_name}{suffix}.mid")
-    pm.write(mid_out)
-
-    if want_score:
-        status("楽譜ファイルを作っています…")
-        progress(85)
-        xml_out = os.path.join(outdir, f"{stem_name}.musicxml")
-        try:
-            from music21 import converter
-            score = converter.parse(mid_out)
-            score.write("musicxml", fp=xml_out)
-        except Exception as e:
-            raise RuntimeError("楽譜化に失敗しました: " + str(e)[:200])
-        progress(100)
-        done(mid_out)
-        done(xml_out)
-        return
-
-    out_wav = os.path.join(workdir, "render.wav")
-    render_with_tone(pm, args.tone, workdir, out_wav)
-    dst = os.path.join(outdir, f"{stem_name}{suffix}.{args.format}")
-    encode_audio(out_wav, dst)
-    progress(100)
-    done(dst)
-    done(mid_out)  # MIDI もおまけで残す
-
-
-def do_shift(args):
-    """ベース試聴 WAV にテンポ/キーを音声変換で即時適用する (リアルタイム編集用)。"""
-    if not args.base or not os.path.exists(args.base):
-        raise RuntimeError("ベース音声がありません")
-    status("設定を反映しています…")
-    sr = 44100
-    ratio = 2 ** (args.key / 12.0)
-    filters = []
-    if args.key != 0:
-        filters.append(f"asetrate={int(sr * ratio)},aresample={sr}")
-    f = (args.tempo / 100.0) / ratio
-    while f > 2.0:
-        filters.append("atempo=2.0")
-        f /= 2.0
-    while f < 0.5:
-        filters.append("atempo=0.5")
-        f /= 0.5
-    if abs(f - 1.0) > 0.001:
-        filters.append(f"atempo={f:.4f}")
-    if not filters:
-        shutil.copyfile(args.base, args.out)
-    else:
-        r = run([ffmpeg_exe(), "-y", "-v", "error", "-i", args.base,
-                 "-af", ",".join(filters), args.out])
-        if r.returncode != 0:
-            raise RuntimeError("設定の反映に失敗しました: " +
-                               (r.stderr or "")[-200:])
-    done(args.out)
-
-
 def safe_stem(name):
     """Windows が末尾の空白/ドットを切り捨てる問題と使用不可文字を回避する。"""
     s = (name or "audio").strip().rstrip(". ")
@@ -804,45 +1381,6 @@ def work_stem(name):
             out.append("_")
     s = "".join(out).strip().rstrip(". ")
     return s or "audio"
-
-
-def do_preview(args):
-    """冒頭だけ採譜してプレビュー WAV を作る (設定変更の試聴用)。"""
-    stem_name = work_stem(os.path.splitext(os.path.basename(args.input))[0])
-    workdir = os.path.join(BASE, "work", stem_name)
-    os.makedirs(workdir, exist_ok=True)
-    wav = extract_audio(args.input, workdir)
-    # 冒頭 PREVIEW_SEC 秒だけに切り取る
-    trim = os.path.join(workdir, "preview_input.wav")
-    ff = ffmpeg_exe()
-    r = run([ff, "-y", "-v", "error", "-i", wav, "-t", "25", trim])
-    if r.returncode != 0 or not os.path.exists(trim):
-        trim = wav
-    pm = transcribe(trim, args.sensitivity)
-    src_mid = os.path.join(workdir, "preview_src.mid")
-    pm.write(src_mid)
-    print(f"CACHED {src_mid}", flush=True)
-    pm = adjust_midi(pm, args.tempo, args.key)
-    out_wav = os.path.join(workdir, "preview.wav")
-    render_with_tone(pm, args.tone, workdir, out_wav)
-    progress(100)
-    done(out_wav)
-
-
-def do_render(args):
-    """キャッシュ済み MIDI を今の設定でレンダリングし直す。"""
-    import pretty_midi
-    if not args.midi or not os.path.exists(args.midi):
-        raise RuntimeError("元の楽譜データがありません。先にプレビューしてください")
-    pm = pretty_midi.PrettyMIDI(args.midi)
-    if args.maxsec > 0:
-        for inst in pm.instruments:
-            inst.notes = [n for n in inst.notes if n.start < args.maxsec]
-    pm = adjust_midi(pm, args.tempo, args.key)
-    workdir = os.path.dirname(os.path.abspath(args.midi))
-    render_with_tone(pm, args.tone, workdir, args.out)
-    progress(100)
-    done(args.out)
 
 
 def do_mix(args):
@@ -901,7 +1439,8 @@ def main():
     ap.add_argument("--mode", required=True,
                     choices=["piano", "guitar", "score", "separate",
                              "preview", "render", "mix", "zunda", "shift",
-                             "sep_preview", "probe", "vc_compare"])
+                             "sep_preview", "probe", "vc_compare",
+                             "tts_rvc", "train_rvc"])
     ap.add_argument("--tone", default="grand_piano")
     ap.add_argument("--tempo", type=int, default=100)
     ap.add_argument("--key", type=int, default=0)
@@ -929,34 +1468,49 @@ def main():
                     choices=["normal", "high"])
     ap.add_argument("--preview-sec", type=int, default=0)
     ap.add_argument("--zunda-engine", default="vc",
-                    choices=["vc", "score"])
+                    choices=["vc", "score", "rvc"])
+    ap.add_argument("--rvc-model", default="")
+    ap.add_argument("--tts-text-file", default="")
+    ap.add_argument("--train-name", default="")
+    ap.add_argument("--train-gender", default="female",
+                    choices=["female", "male"])
+    ap.add_argument("--train-epochs", type=int, default=150)
+    ap.add_argument("--train-overwrite", type=int, default=0)
     ap.add_argument("--vvol", type=int, default=100)
     ap.add_argument("--avol", type=int, default=100)
     ap.add_argument("--base")
     args = ap.parse_args()
 
     try:
+        # v1.3.0 で廃止したモード (ピアノ化・ギター化・楽譜化と、その
+        # リアルタイム編集用の preview / render / shift) は、古い呼び
+        # 出しがあっても穏当にエラーで終わるようにする
+        if args.mode in ("piano", "guitar", "score",
+                         "preview", "render", "shift"):
+            raise RuntimeError("その機能は今のバージョンではなくなりました")
         if args.mode == "probe":
             do_probe(args)
-            return
-        if args.mode == "render":
-            do_render(args)
-            status("完了しました")
-            return
-        if args.mode == "shift":
-            do_shift(args)
-            status("完了しました")
             return
         if args.mode == "mix":
             do_mix(args)
             status("完了しました")
             return
-        if args.mode == "preview":
-            do_preview(args)
-            status("完了しました")
-            return
         if args.mode == "sep_preview":
             do_sep_preview(args)
+            status("完了しました")
+            return
+        if args.mode == "tts_rvc":
+            if not args.outdir:
+                raise RuntimeError("出力先が必要です")
+            os.makedirs(args.outdir, exist_ok=True)
+            do_tts_rvc(args)
+            status("完了しました")
+            return
+        if args.mode == "train_rvc":
+            if not args.outdir:
+                raise RuntimeError("出力先が必要です")
+            os.makedirs(args.outdir, exist_ok=True)
+            do_train_rvc(args)
             status("完了しました")
             return
         if not args.input or not args.outdir:
@@ -978,6 +1532,17 @@ def main():
                          fingerprint=fingerprint,
                          lyrics_file=args.lyrics_file or "",
                          whisper=args.whisper)
+            elif args.zunda_engine == "rvc":
+                do_zunda_rvc(wav, workdir, args.outdir, stem_name,
+                             args.format, args.shifts,
+                             fingerprint=fingerprint,
+                             vc_source=args.vc_source,
+                             key_shift=args.key,
+                             preview_sec=args.preview_sec,
+                             vc_trim=args.vc_trim,
+                             vc_clean=args.vc_clean,
+                             vc_keyauto=args.vc_keyauto,
+                             rvc_model=args.rvc_model or "")
             else:
                 do_zunda_vc(wav, workdir, args.outdir, stem_name,
                             args.format, args.shifts,
@@ -994,12 +1559,8 @@ def main():
         elif args.mode == "vc_compare":
             do_vc_compare(wav, workdir, args.outdir, stem_name,
                           args.format, args)
-        elif args.mode == "score":
-            do_convert(wav, workdir, args.outdir, stem_name, args,
-                       want_score=True)
         else:
-            do_convert(wav, workdir, args.outdir, stem_name, args,
-                       want_score=False)
+            raise RuntimeError("その機能は今のバージョンではなくなりました")
         status("完了しました")
     except Exception as e:
         print(f"ERROR {e}", flush=True)

@@ -13,6 +13,10 @@ builtin_refs/
 builtin_refs_src/
 vc_ref.wav
 
+# 学習済み RVC モデル (個人の声データ)
+rvc_models/
+*.index
+
 # 出力・作業ファイル
 output/
 work/

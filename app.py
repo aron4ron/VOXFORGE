@@ -10,6 +10,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases、通知のみ・自動更新はしない) ---
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.4.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "otohen-koubou/releases/latest")
 
@@ -130,29 +131,22 @@ _VISTA_SKIES = [
     ["#241046", "#42125a", "#6d1a5e", "#a52b64", "#d64766", "#f27055"],
 ]
 
+# 2026-11-22 (v1.3.0): ピアノ化・ギター化・楽譜化モードは廃止した。
+# 2026-11-22 (v1.4.0): 「モデル学習」モードを追加。
+# アプリから RVC モデルを学習できる (性別を選ぶと読み上げの
+# 土台の声が合う方になる)。
 MODES = [
-    ("piano", "ピアノ化", "曲をピアノの音に"),
-    ("guitar", "ギター化", "曲をギターの音に"),
-    ("score", "楽譜化", "楽譜とMIDIにする"),
     ("separate", "声と音楽を分ける", "歌声と伴奏に切り離す"),
     ("zunda", "声を変えて歌わせる", "ずんだもん以外の声も選べます"),
+    ("train", "声のモデルを学習する", "録音から新しい声のモデルを作ります"),
 ]
-TONES = {
-    "piano": [("grand_piano", "グランドピアノ"), ("e_piano", "エレキピアノ"),
-              ("music_box", "オルゴール"), ("bright_piano", "ブライトピアノ"),
-              ("harpsichord", "チェンバロ")],
-    "guitar": [("nylon_guitar", "ナイロン"), ("steel_guitar", "スチール"),
-               ("clean_guitar", "クリーンエレキ"), ("jazz_guitar", "ジャズ"),
-               ("muted_guitar", "ミュート")],
-    "zunda": [("zunda_normal", "ふつう"), ("zunda_amama", "あまあま"),
-              ("zunda_tsuntsun", "ツンツン"), ("zunda_hisohiso", "ヒソヒソ"),
-              ("zunda_herohero", "ヘロヘロ"), ("zunda_namidame", "なみだめ"),
-              ("zunda_sexy", "セクシー")],
-}
+# ウィンドウの高さ (最下部のビスタ帯 76px を含む)。文字 1.0倍固定で
+# 実測した必要高さ: 分離 723 / 歌わせる RVC 863 / 歌わせる Seed-VC 914
+# (test_v13_gui.py の NEED 計測)。最大の Seed-VC に余裕を持たせた値。
+WIN_H = 936
 AUDIO_EXTS = [("音楽・動画ファイル",
                "*.mp3 *.wav *.m4a *.flac *.ogg *.mp4 *.mov *.mkv *.webm"),
               ("すべてのファイル", "*.*")]
-SENSITIVITIES = [("few", "少なめ"), ("normal", "ふつう"), ("many", "多め")]
 SEP_QUALITIES = [("1", "ふつう"), ("4", "高精度")]
 # フォルダをドロップしたときに取り込む拡張子 (非再帰)
 AUDIO_FILE_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac",
@@ -179,6 +173,47 @@ def scan_builtin_refs():
         return (1, 0, it["name"])
     items.sort(key=key)
     return items
+
+
+# 学習モデル (RVC) の置き場所と実行環境
+RVC_MODELS_DIR = os.path.join(BASE, "rvc_models")
+RVC_VENV_PY = os.path.join(os.path.dirname(BASE), "rvc", "venv",
+                           "Scripts", "python.exe")
+
+
+def scan_rvc_models():
+    """rvc_models フォルダ内の学習モデル一覧 [{"name","display"}] を返す。
+    .pth のあるサブフォルダだけをモデルとみなす。フォルダが無い・
+    空の環境 (配布先など) では空リストを返し、画面は案内表示になる。"""
+    items = []
+    if os.path.isdir(RVC_MODELS_DIR):
+        for name in sorted(os.listdir(RVC_MODELS_DIR)):
+            d = os.path.join(RVC_MODELS_DIR, name)
+            if not os.path.isdir(d):
+                continue
+            try:
+                files = os.listdir(d)
+            except Exception:
+                continue
+            if not any(f.lower().endswith(".pth") for f in files):
+                continue
+            disp = name
+            mp = os.path.join(d, "model.json")
+            if os.path.exists(mp):
+                try:
+                    meta = json.load(open(mp, encoding="utf-8-sig"))
+                    if meta.get("display"):
+                        disp = str(meta["display"])
+                except Exception:
+                    pass
+            items.append({"name": name, "display": disp})
+    return items
+
+
+def voicevox_available():
+    """読み上げ用の VOICEVOX エンジンがこの PC にあるかどうか。"""
+    return os.path.isdir(os.path.join(BASE, "voicevox_engine_gpu")) \
+        or os.path.isdir(os.path.join(BASE, "voicevox_engine"))
 
 
 def load_settings():
@@ -214,12 +249,17 @@ class App(_Base):
             except Exception:
                 pass
         self.settings = load_settings()
-        self.large = bool(self.settings.get("large", False))
-        self.mode = self.settings.get("mode", "piano")
-        self.tone = self.settings.get("tone", "grand_piano")
+        # 文字サイズは通常 (1.0倍) 固定 (v1.3.0 で切替ボタンを廃止)。
+        # 設定ファイルに large=true が残っていても通常表示にする。
+        self.large = False
+        self.settings["large"] = False
+        self.mode = self.settings.get("mode", "zunda")
+        if self.mode not in [m[0] for m in MODES]:
+            # 廃止したモード (ピアノ化など) が保存されていたら
+            # 歌わせるモードに落とす (落とさないためのガード)
+            self.mode = "zunda"
         self.fmt = self.settings.get("format", "mp3")
         self.key_shift = int(self.settings.get("key", 0))
-        self.sensitivity = self.settings.get("sensitivity", "normal")
         self.sep_shifts = str(self.settings.get("sep_shifts", "1"))
         self.vc_source = self.settings.get("vc_source", "song")
         if self.vc_source not in ("song", "own"):
@@ -245,6 +285,24 @@ class App(_Base):
             self.whisper = "normal"
         self.vc_keyauto = bool(self.settings.get("vc_keyauto", True))
         self.vc_clean = bool(self.settings.get("vc_clean", True))
+        self.sing_engine = self.settings.get("sing_engine", "seedvc")
+        if self.sing_engine not in ("seedvc", "rvc"):
+            self.sing_engine = "seedvc"
+        self.rvc_models = scan_rvc_models()
+        self.rvc_model = self.settings.get("rvc_model", "")
+        if self.rvc_model not in [m["name"] for m in self.rvc_models]:
+            self.rvc_model = self.rvc_models[0]["name"] \
+                if self.rvc_models else ""
+        self.train_gender = self.settings.get("train_gender", "female")
+        if self.train_gender not in ("female", "male"):
+            self.train_gender = "female"
+        try:
+            self.train_epochs = int(self.settings.get("train_epochs", 150))
+        except Exception:
+            self.train_epochs = 150
+        if self.train_epochs not in (100, 150):
+            self.train_epochs = 150
+        self.train_name = ""
         self.chime = bool(self.settings.get("chime", True))
         self.presets = []
         for ent in self.settings.get("presets", []) or []:
@@ -265,15 +323,10 @@ class App(_Base):
         self.batch_total = 0
         self.proc = None
         self.job_kind = None
-        self.render_source = None      # 再レンダリング用 MIDI (cache)
-        self.render_source_key = None  # (input_path, sensitivity)
-        self.rt_base = {}              # リアルタイム編集用ベース音声 tone->path
-        self.rt_pending = False
         self.mix_pending = False
         self._mix_job = None
         self.mix_vocal = None
         self.mix_accomp = None
-        self._rerender_job = None
         self.msg_queue = queue.Queue()
         self._update_notified = False  # 更新通知は起動ごとに1回だけ
         self._vista_phase = 0.0      # 背景ビスタのアニメーション位相
@@ -282,10 +335,10 @@ class App(_Base):
         self.fonts = []  # (widget, base_size, weight)
 
         self.title(f"♪ おとへん工房 v{APP_VERSION}")
-        # 2026-11-20 実測: 文字おおきい(1.3x)では中カラムの要求高さが
-        # 841px 必要 (ずんだもん化のもと等が下端で切れたため拡大)
-        # 2026-11-21: 最下部に風景ビスタ帯 (76px) を追加したため +76
-        win_h = 860 + 76
+        # 2026-11-22 (v1.3.0): 文字は通常 (1.0倍) 固定になり、モードも
+        # 2つに減ったので、1.0倍・全モードでの実測に合わせて再設定。
+        # 最下部の風景ビスタ帯 (76px) を含む。
+        win_h = WIN_H
         self.minsize(1240, win_h)
         try:
             sw = self.winfo_screenwidth()
@@ -302,12 +355,16 @@ class App(_Base):
         self._apply_mode()
         self._apply_text_size()
         self._rebuild_ref_menu()
+        self._rebuild_rvc_menu()
+        self._set_sing_engine(self.sing_engine)
         self._rebuild_preset_chips()
         self._set_vc_trim(self.vc_trim)
         self._set_vc_steps(self.vc_steps)
         self._set_whisper(self.whisper)
         self._set_vc_keyauto(self.vc_keyauto)
         self._set_vc_clean(self.vc_clean)
+        self._set_train_gender(self.train_gender)
+        self._set_train_epochs(self.train_epochs)
         self._set_chime(self.chime)
         self._show_recent_outputs()
         self._setup_dnd()
@@ -338,17 +395,6 @@ class App(_Base):
         head.pack(fill="x")
         title = self._label(head, "♪ おとへん工房 🌴", 22, "bold")
         title.pack(side="left", padx=18, pady=10)
-        self.btn_large = ctk.CTkButton(
-            head, text="文字 おおきい", width=130, height=38, corner_radius=18,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
-            command=lambda: self._set_text_size(True))
-        self.btn_large.pack(side="right", padx=8, pady=8)
-        self.btn_normal = ctk.CTkButton(
-            head, text="文字 ふつう", width=130, height=38, corner_radius=18,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
-            command=lambda: self._set_text_size(False))
-        self.btn_normal.pack(side="right", padx=2, pady=8)
-        self.fonts += [(self.btn_large, 14, "bold"), (self.btn_normal, 14, "bold")]
         self.play_latest_btn = ctk.CTkButton(
             head, text="▶ 最新の出力を再生", width=224, height=38, corner_radius=18,
             fg_color="#2d174e", border_color="#7e42ad", border_width=2,
@@ -403,8 +449,9 @@ class App(_Base):
         self._label(col_a, "なにをする？", 17, "bold").pack(anchor="w")
         self.mode_buttons = {}
         for key, name, desc in MODES:
-            # zunda は文言が長く1行では幅 (400px) に収まらないため2行にする
-            txt = f"{name}\n{desc}" if key == "zunda" \
+            # zunda / train は文言が長く1行では幅 (400px) に
+            # 収まらないため2行にする
+            txt = f"{name}\n{desc}" if key in ("zunda", "train") \
                 else f"{name}　{desc}"
             b = ctk.CTkButton(
                 col_a, text=txt, height=56, corner_radius=22,
@@ -470,14 +517,6 @@ class App(_Base):
         self.custom_panel = panel
         self._label(panel, "✦ カスタム設定", 17, "bold", ACCENT).pack(anchor="w", padx=14, pady=(10, 2))
 
-        self.tone_row = ctk.CTkFrame(panel, fg_color=PANEL2)
-        self.tone_row.pack(fill="x", padx=14, pady=3)
-        self.tone_label = self._label(self.tone_row, "音の種類", 15, "bold")
-        self.tone_label.pack(anchor="w", pady=(0, 3))
-        self.tone_chips = ctk.CTkFrame(self.tone_row, fg_color=PANEL2)
-        self.tone_chips.pack(fill="x")
-        self.tone_buttons = {}
-
         def _row():
             f = ctk.CTkFrame(panel, fg_color=PANEL2)
             f.pack(fill="x", padx=14, pady=3)
@@ -511,21 +550,6 @@ class App(_Base):
             self.fonts.append((b, 14, "bold"))
         self.fmt_note = self._label(frow, "", 12, "normal", SUB)
         self.fmt_note.pack(anchor="w", pady=(3, 0))
-
-        srow = _row()
-        self._label(srow, "採譜の細かさ（ピアノ化・ギター化・楽譜化用）", 15, "bold").pack(
-            anchor="w", pady=(0, 3))
-        sbtns = ctk.CTkFrame(srow, fg_color=PANEL2)
-        sbtns.pack(fill="x")
-        self.sens_buttons = {}
-        for sv, sl in SENSITIVITIES:
-            b = ctk.CTkButton(sbtns, text=sl, width=86, height=36, corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad",
-                              border_width=2,
-                              command=lambda v=sv: self._set_sensitivity(v))
-            b.pack(side="left", padx=3)
-            self.sens_buttons[sv] = b
-            self.fonts.append((b, 14, "bold"))
 
         qrow = _row()
         self._label(qrow, "分離の精度", 15, "bold").pack(anchor="w", pady=(0, 3))
@@ -640,15 +664,54 @@ class App(_Base):
         self.vc_title_label = self._label(
             self.vc_note_panel, "ずんだもんに歌わせる", 15, "bold")
         self.vc_title_label.pack(anchor="w", padx=14, pady=(10, 2))
-        self._label(
+        self.vc_desc_label = self._label(
             self.vc_note_panel,
             "元の歌い方そのままに、声だけを選んだ声に変えます。歌詞は元のまま変わりません。歌詞を変えたいときは「自分の歌声」で、変えたい歌詞で歌った録音を使ってね。変換には曲の長さくらい（5分の曲で約8分）かかります。",
-            12, "normal", SUB, wraplength=400).pack(
-            anchor="w", padx=14, pady=(0, 6))
-        self._label(self.vc_note_panel, "② 歌わせる声", 13,
-                    "bold").pack(anchor="w", padx=14, pady=(2, 2))
+            12, "normal", SUB, wraplength=400)
+        self.vc_desc_label.pack(anchor="w", padx=14, pady=(0, 6))
+        # 変換エンジンの切替 (Seed-VC の参照ボイス方式 / RVC の学習モデル方式)
+        self.engine_row = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
+        self.engine_row.pack(fill="x", padx=14, pady=(0, 2))
+        self._label(self.engine_row, "変換エンジン", 13, "bold").pack(
+            anchor="w", pady=(0, 3))
+        ebtns = ctk.CTkFrame(self.engine_row, fg_color=PANEL2)
+        ebtns.pack(fill="x")
+        self.engine_buttons = {}
+        for ev, el in (("seedvc", "Seed-VC（参照ボイス）"),
+                       ("rvc", "学習モデル（RVC）")):
+            b = ctk.CTkButton(ebtns, text=el, width=168, height=34,
+                              corner_radius=17,
+                              fg_color="#2d174e", border_color="#7e42ad",
+                              border_width=2,
+                              command=lambda v=ev: self._set_sing_engine(v))
+            b.pack(side="left", padx=3)
+            self.engine_buttons[ev] = b
+            self.fonts.append((b, 13, "bold"))
+        # 学習モデルの選択 (RVC のときだけ出す)
+        self.rvc_row2 = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
+        self.rvc_row2.pack(fill="x", padx=14, pady=(0, 4))
+        self._label(self.rvc_row2, "学習モデル", 13, "bold").pack(
+            side="left", padx=(0, 8))
+        self.rvc_menu = ctk.CTkOptionMenu(
+            self.rvc_row2, values=["（モデルがありません）"], width=232,
+            height=38, corner_radius=18, fg_color="#2d174e",
+            button_color="#5b2a86", button_hover_color="#7e42ad",
+            text_color=TEXT, dropdown_fg_color="#2d174e",
+            dropdown_text_color=TEXT, dropdown_hover_color="#5b2a86",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            dropdown_font=ctk.CTkFont(size=14),
+            command=self._on_rvc_menu)
+        self.rvc_menu.pack(side="left")
+        self.fonts.append((self.rvc_menu, 14, "bold"))
+        self.rvc_note = self._label(
+            self.vc_note_panel, "", 11, "normal", SUB, wraplength=400)
+        self.rvc_note.pack(anchor="w", padx=14, pady=(0, 4))
+        self.ref_title_label = self._label(self.vc_note_panel, "② 歌わせる声",
+                                           13, "bold")
+        self.ref_title_label.pack(anchor="w", padx=14, pady=(2, 2))
         refrow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
         refrow.pack(fill="x", padx=14)
+        self.ref_row_frame = refrow
         self.ref_menu = ctk.CTkOptionMenu(
             refrow, values=["ずんだもん"], width=232, height=38,
             corner_radius=18, fg_color="#2d174e", button_color="#5b2a86",
@@ -669,6 +732,7 @@ class App(_Base):
         self.fonts.append((self.ref_play_btn, 14, "bold"))
         addrow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
         addrow.pack(fill="x", padx=14, pady=(4, 2))
+        self.ref_add_row = addrow
         self.ref_add_btn = ctk.CTkButton(
             addrow, text="＋ 声を追加する", width=210, height=36, corner_radius=18,
             fg_color="#2d174e", border_color="#7e42ad", border_width=2,
@@ -682,12 +746,14 @@ class App(_Base):
             command=self._delete_vc_ref)
         self.ref_del_btn.pack(side="left", padx=(6, 0))
         self.fonts.append((self.ref_del_btn, 13, "bold"))
-        self._label(self.vc_note_panel,
-                    "スマホで録った自分の声（会話でも歌でも）も追加できます",
-                    11, "normal", SUB, wraplength=400).pack(
-            anchor="w", padx=14, pady=(0, 4))
+        self.ref_note_label = self._label(
+            self.vc_note_panel,
+            "スマホで録った自分の声（会話でも歌でも）も追加できます",
+            11, "normal", SUB, wraplength=400)
+        self.ref_note_label.pack(anchor="w", padx=14, pady=(0, 4))
         trow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
         trow.pack(fill="x", padx=14, pady=2)
+        self.trim_row = trow
         self._label(trow, "自分の歌声の前後の無音を切る", 13, "bold").pack(
             side="left", padx=(0, 8))
         self.trim_buttons = {}
@@ -701,6 +767,7 @@ class App(_Base):
             self.fonts.append((b, 13, "bold"))
         strow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
         strow.pack(fill="x", padx=14, pady=2)
+        self.steps_row = strow
         self._label(strow, "速さ・きれいさ", 13, "bold").pack(
             side="left", padx=(0, 8))
         self.steps_buttons = {}
@@ -712,12 +779,14 @@ class App(_Base):
             b.pack(side="left", padx=3)
             self.steps_buttons[sv] = b
             self.fonts.append((b, 13, "bold"))
-        self._label(self.vc_note_panel,
-                    "速い＝変換ステップ少なめで短時間／きれい＝じっくり高音質",
-                    11, "normal", SUB, wraplength=400).pack(
-            anchor="w", padx=14, pady=(0, 4))
+        self.steps_note = self._label(
+            self.vc_note_panel,
+            "速い＝変換ステップ少なめで短時間／きれい＝じっくり高音質",
+            11, "normal", SUB, wraplength=400)
+        self.steps_note.pack(anchor="w", padx=14, pady=(0, 4))
         karow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
         karow.pack(fill="x", padx=10, pady=2)
+        self.keyauto_row = karow
         self._label(karow, "キーを声に自動で合わせる", 13, "bold").pack(
             side="left", padx=(0, 6))
         self.keyauto_buttons = {}
@@ -750,6 +819,7 @@ class App(_Base):
             anchor="w", padx=14, pady=(0, 4))
         wrow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
         wrow.pack(fill="x", padx=14, pady=2)
+        self.whisper_row = wrow
         self._label(wrow, "歌詞の聞き取り", 13, "bold").pack(
             side="left", padx=(0, 8))
         self.whisper_buttons = {}
@@ -763,12 +833,14 @@ class App(_Base):
             b.pack(side="left", padx=3)
             self.whisper_buttons[wv] = b
             self.fonts.append((b, 13, "bold"))
-        self._label(self.vc_note_panel,
-                    "歌い直し方式で歌詞を聞き取る精度です（声質変換には影響しません）",
-                    11, "normal", SUB, wraplength=400).pack(
-            anchor="w", padx=14, pady=(0, 4))
+        self.whisper_note = self._label(
+            self.vc_note_panel,
+            "歌い直し方式で歌詞を聞き取る精度です（声質変換には影響しません）",
+            11, "normal", SUB, wraplength=400)
+        self.whisper_note.pack(anchor="w", padx=14, pady=(0, 4))
         vcbtn_row = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
         vcbtn_row.pack(anchor="w", padx=14, pady=(6, 12))
+        self.vc_btn_row = vcbtn_row
         self.vc_preview_btn = ctk.CTkButton(
             vcbtn_row, text="▶ 冒頭30秒だけ試す", width=210,
             height=42, fg_color=BLUE, text_color="#07303c",
@@ -786,10 +858,42 @@ class App(_Base):
             command=self._open_compare)
         self.compare_btn.pack(side="left", padx=(8, 0))
         self.fonts.append((self.compare_btn, 15, "bold"))
+        # height=1: 空の CTkFrame は既定で高さ200を要求してしまい、
+        # パネル全体を押し下げて下の項目を潰すため (実測で判明)。
+        # 結果の行が入れば propagation で必要な分だけ広がる。
         self.compare_results = ctk.CTkFrame(self.vc_note_panel,
-                                            fg_color=PANEL2)
+                                            fg_color=PANEL2, height=1)
         self.compare_results.pack(fill="x", padx=14, pady=(0, 10))
         self.compare_rows = []
+
+        # --- テキスト読み上げ (学習モデル RVC のときだけ出す) ---
+        self.tts_panel = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
+        self.tts_panel.pack(fill="x", padx=14, pady=(2, 8))
+        self._label(self.tts_panel, "テキスト読み上げ", 15, "bold").pack(
+            anchor="w", pady=(0, 2))
+        self.tts_box = ctk.CTkTextbox(self.tts_panel, height=64,
+                                      corner_radius=16,
+                                      fg_color="#120826",
+                                      border_color="#7e42ad",
+                                      border_width=2)
+        self.tts_box.pack(fill="x", pady=(0, 6))
+        self.fonts.append((self.tts_box, 13, "normal"))
+        if self.settings.get("tts_text"):
+            self.tts_box.insert("1.0", self.settings["tts_text"])
+        tts_btn_row = ctk.CTkFrame(self.tts_panel, fg_color=PANEL2)
+        tts_btn_row.pack(anchor="w")
+        self.tts_btn = ctk.CTkButton(
+            tts_btn_row, text="▶ 読み上げる", width=210,
+            height=42, fg_color=BLUE, text_color="#07303c",
+            hover_color="#6fe5f8", corner_radius=20,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            command=self._start_tts)
+        self.tts_btn.pack(side="left")
+        self.fonts.append((self.tts_btn, 15, "bold"))
+        self.tts_note = self._label(
+            self.tts_panel, "書いた文章を、学習した声で読み上げます",
+            11, "normal", SUB, wraplength=400)
+        self.tts_note.pack(anchor="w", pady=(4, 0))
 
         # --- 右: リアルタイム編集 ---
         prev = ctk.CTkFrame(col_c, fg_color=PANEL2, border_color=BORDER,
@@ -799,7 +903,7 @@ class App(_Base):
         self._label(prev, "リアルタイム編集", 17, "bold").pack(
             anchor="w", padx=14, pady=(12, 2))
         self.rt_desc = self._label(
-            prev, "試聴をはじめると、音の種類・キーを変えた瞬間に鳴り直します（ループ再生）。決まったら「この設定で出力」で本番ファイルを作ります",
+            prev, "試聴をはじめると、冒頭30秒で声と音楽を分けて試せます。下のミキサーでバランスを調整して、決まったら「この設定で出力」で全体を分離します（バランスも反映されます）",
             12, "normal", SUB, wraplength=400)
         self.rt_desc.pack(anchor="w", padx=14)
         prow = ctk.CTkFrame(prev, fg_color=PANEL2)
@@ -869,6 +973,63 @@ class App(_Base):
         self.fonts += [(self.mix_play_btn, 15, "bold"),
                        (self.mix_save_btn, 15, "bold")]
         # 最初は隠す (分離完了で表示)
+
+        # --- 右: モデル学習 (学習モードのときだけ出す) ---
+        self.train_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
+                                        border_color=BORDER,
+                                        border_width=2, corner_radius=24)
+        self._label(self.train_panel, "声のモデルを学習する", 17,
+                    "bold").pack(anchor="w", padx=14, pady=(12, 2))
+        self._label(
+            self.train_panel,
+            "上で選んだファイル（歌声でも会話でもOK）を素材にして、その声の学習モデルを作ります。学習には時間がかかります（10分の素材で30分くらい）。できたモデルは「声を変えて歌わせる」で選べるようになります。",
+            12, "normal", SUB, wraplength=400).pack(
+            anchor="w", padx=14, pady=(0, 6))
+        nrow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
+        nrow.pack(fill="x", padx=14, pady=2)
+        self._label(nrow, "モデルの名前（英数字）", 13, "bold").pack(
+            anchor="w", pady=(0, 3))
+        self.train_name_entry = ctk.CTkEntry(
+            nrow, height=38, corner_radius=16, fg_color="#120826",
+            border_color="#7e42ad", border_width=2,
+            placeholder_text="例: myvoice1")
+        self.train_name_entry.pack(fill="x")
+        self.fonts.append((self.train_name_entry, 14, "normal"))
+        grow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
+        grow.pack(fill="x", padx=14, pady=2)
+        self._label(grow, "素材の声はどっち？", 13, "bold").pack(
+            anchor="w", pady=(0, 3))
+        gbtns = ctk.CTkFrame(grow, fg_color=PANEL2)
+        gbtns.pack(fill="x")
+        self.train_gender_buttons = {}
+        for gv, gl in (("female", "女性"), ("male", "男性")):
+            b = ctk.CTkButton(gbtns, text=gl, width=110, height=36,
+                              corner_radius=18,
+                              fg_color="#2d174e", border_color="#7e42ad",
+                              border_width=2,
+                              command=lambda v=gv: self._set_train_gender(v))
+            b.pack(side="left", padx=3)
+            self.train_gender_buttons[gv] = b
+            self.fonts.append((b, 14, "bold"))
+        lrow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
+        lrow.pack(fill="x", padx=14, pady=2)
+        self._label(lrow, "学習の長さ", 13, "bold").pack(
+            anchor="w", pady=(0, 3))
+        lbtns = ctk.CTkFrame(lrow, fg_color=PANEL2)
+        lbtns.pack(fill="x")
+        self.train_epochs_buttons = {}
+        for ev, el in ((100, "速い"), (150, "標準")):
+            b = ctk.CTkButton(lbtns, text=el, width=110, height=36,
+                              corner_radius=18,
+                              fg_color="#2d174e", border_color="#7e42ad",
+                              border_width=2,
+                              command=lambda v=ev: self._set_train_epochs(v))
+            b.pack(side="left", padx=3)
+            self.train_epochs_buttons[ev] = b
+            self.fonts.append((b, 14, "bold"))
+        self.train_note = self._label(
+            self.train_panel, "", 11, "normal", SUB, wraplength=400)
+        self.train_note.pack(anchor="w", padx=14, pady=(6, 12))
 
     # ---------- 背景ビスタ (夕焼け・ヤシ・波) ----------
     # 最下部の帯だけを 180ms 間隔で描き直す控えめなアニメーション。
@@ -984,23 +1145,14 @@ class App(_Base):
             pass
 
     # ---------- 状態の反映 ----------
-    def _set_text_size(self, large):
-        self.large = large
-        self.settings["large"] = large
-        save_settings(self.settings)
-        self._apply_text_size()
-
     def _apply_text_size(self):
-        scale = 1.3 if self.large else 1.0
+        # 文字サイズは通常 (1.0倍) 固定 (v1.3.0 で切替を廃止した)。
+        # 新しく作られたウィジェットにも基本サイズを適用するために残す。
         for w, base, weight in self.fonts:
             try:
-                w.configure(font=ctk.CTkFont(size=int(base * scale), weight=weight))
+                w.configure(font=ctk.CTkFont(size=base, weight=weight))
             except Exception:
                 pass
-        on = {"fg_color": ACCENT, "text_color": "#14161a", "border_color": ACCENT}
-        off = {"fg_color": "#2d174e", "text_color": TEXT, "border_color": "#7e42ad"}
-        self.btn_large.configure(**(on if self.large else off))
-        self.btn_normal.configure(**(off if self.large else on))
 
     def _chip(self, btn, selected):
         if selected:
@@ -1009,11 +1161,10 @@ class App(_Base):
             btn.configure(fg_color="#2d174e", text_color=TEXT, border_color="#7e42ad")
 
     def _set_mode(self, key):
+        if key not in [m[0] for m in MODES]:
+            return  # 廃止したモードは選べない (プリセット経由でも落とさない)
         self.mode = key
         self.settings["mode"] = key
-        if key in TONES and self.tone not in dict(TONES[key]):
-            self.tone = TONES[key][0][0]
-            self.settings["tone"] = self.tone
         save_settings(self.settings)
         self._apply_mode()
 
@@ -1023,46 +1174,16 @@ class App(_Base):
                 b.configure(border_color=ACCENT, fg_color="#3d1638")
             else:
                 b.configure(border_color=BORDER, fg_color=PANEL)
-        # 音の種類チップを作り直す
-        for b in self.tone_buttons.values():
-            b.destroy()
-        self.tone_buttons = {}
-        tones = TONES.get(self.mode)
-        if tones and self.mode != "zunda":
-            self.tone_label.configure(text="音の種類")
-            self.tone_row.pack(fill="x", padx=14, pady=4)
-            for i, (tk_, tl) in enumerate(tones):
-                b = ctk.CTkButton(self.tone_chips, text=tl, width=118, corner_radius=16,
-                                  height=36,
-                                  border_width=2,
-                                  command=lambda v=tk_: self._set_tone(v))
-                b.grid(row=i // 3, column=i % 3, padx=3, pady=3)
-                self.tone_buttons[tk_] = b
-                self.fonts.append((b, 14, "bold"))
-                self._chip(b, tk_ == self.tone)
-        else:
-            self.tone_row.pack_forget()
         self._set_key(self.key_shift)
         self._set_fmt(self.fmt)
-        self._set_sensitivity(self.sensitivity)
         self._set_sep_quality(self.sep_shifts)
-        if self.mode == "score":
-            self.fmt_note.configure(text="楽譜化は MIDI＋MusicXML で保存します")
-        elif self.mode == "separate":
+        if self.mode == "separate":
             self.fmt_note.configure(text="ボーカルと伴奏の2ファイルができます")
         elif self.mode == "zunda":
             self.fmt_note.configure(text="選んだ声の歌声＋伴奏と、歌声だけの2ファイルができます")
-        else:
-            self.fmt_note.configure(text="MIDIファイルも一緒に保存します")
-        if self.mode in ("piano", "guitar"):
-            self.rt_desc.configure(
-                text="試聴をはじめると、音の種類・キーを変えた瞬間に鳴り直します（ループ再生）。決まったら「この設定で出力」で本番ファイルを作ります")
-        elif self.mode == "separate":
+        if self.mode == "separate":
             self.rt_desc.configure(
                 text="試聴をはじめると、冒頭30秒で声と音楽を分けて試せます。下のミキサーでバランスを調整して、決まったら「この設定で出力」で全体を分離します（バランスも反映されます）")
-        else:
-            self.rt_desc.configure(
-                text="このモードでは試聴は使えません")
         # ずんだもん化は声質変換が既定: 歌詞パネルは出さず説明パネルを出す
         self.lyrics_panel.pack_forget()
         if self.mode == "zunda":
@@ -1072,31 +1193,23 @@ class App(_Base):
             self.vc_row.pack_forget()
             self.vc_note_panel.pack_forget()
         self._set_vc_source(self.vc_source)
-        if self.mode in ("piano", "guitar", "separate"):
+        if self.mode == "separate":
             self.rt_panel.pack(fill="x", pady=(0, 0))
         else:
             self.rt_panel.pack_forget()
+        if self.mode == "train":
+            self.train_panel.pack(fill="x", pady=(0, 12))
+            self.fmt_note.configure(text="学習では保存形式は使いません")
+        else:
+            self.train_panel.pack_forget()
+        try:
+            self.start_btn.configure(
+                text="✦ 学習スタート" if self.mode == "train"
+                else "✦ 変換スタート")
+        except Exception:
+            pass
+        self._refresh_train_note()
         self._apply_text_size()
-
-    def _set_tone(self, v):
-        self.tone = v
-        self.settings["tone"] = v
-        save_settings(self.settings)
-        for tk_, b in self.tone_buttons.items():
-            self._chip(b, tk_ == v)
-        self._schedule_rerender()
-
-    def _set_sensitivity(self, v):
-        self.sensitivity = v
-        self.settings["sensitivity"] = v
-        save_settings(self.settings)
-        for sv, b in getattr(self, "sens_buttons", {}).items():
-            self._chip(b, sv == v)
-        # 細かさが変わると採譜し直しが必要
-        if self.render_source_key and \
-                self.render_source_key[1] != v:
-            self.render_source = None
-            self.render_source_key = None
 
     def _set_sep_quality(self, v):
         self.sep_shifts = str(v)
@@ -1155,6 +1268,13 @@ class App(_Base):
     def _update_vc_title(self):
         """右パネルの見出しを選んでいる声に合わせる (例: 四国めたんに歌わせる)。"""
         try:
+            if getattr(self, "sing_engine", "seedvc") == "rvc":
+                disp = next((m["display"] for m in self.rvc_models
+                             if m["name"] == self.rvc_model), "")
+                if disp:
+                    self.vc_title_label.configure(
+                        text=f"{disp}に歌わせる")
+                    return
             label = next((lb for lb, p in self._ref_options()
                           if p == self.vc_ref_sel), "ずんだもん")
             self.vc_title_label.configure(text=f"{label}に歌わせる")
@@ -1233,6 +1353,169 @@ class App(_Base):
         for cv, b in getattr(self, "clean_buttons", {}).items():
             self._chip(b, cv == self.vc_clean)
 
+    # ---------- 変換エンジン切替 (Seed-VC / 学習モデル RVC) ----------
+    def _set_sing_engine(self, v):
+        self.sing_engine = v if v in ("seedvc", "rvc") else "seedvc"
+        self.settings["sing_engine"] = self.sing_engine
+        save_settings(self.settings)
+        self._apply_sing_engine()
+        self._update_vc_title()
+
+    def _apply_sing_engine(self):
+        """エンジン選択に合わせて、歌わせるパネルの表示を切り替える。
+        RVC のときは Seed-VC 専用の項目 (参照ボイス・速さ・聞き取り・
+        聴き比べ) を隠し、学習モデルの選択を出す。"""
+        rvc = getattr(self, "sing_engine", "seedvc") == "rvc"
+        for ev, b in getattr(self, "engine_buttons", {}).items():
+            self._chip(b, ev == self.sing_engine)
+        seed_widgets = []
+        for attr in ("ref_title_label", "ref_row_frame", "ref_add_row",
+                     "ref_note_label", "steps_row", "steps_note",
+                     "whisper_row", "whisper_note"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                seed_widgets.append(w)
+        try:
+            if rvc:
+                for w in seed_widgets:
+                    w.pack_forget()
+                if getattr(self, "compare_btn", None) is not None:
+                    self.compare_btn.pack_forget()
+                if getattr(self, "compare_results", None) is not None:
+                    # 聴き比べ結果欄は Seed-VC 専用。空でも高さ200を
+                    # 要求するので、RVC では隠して読み上げ欄の場所を空ける
+                    self.compare_results.pack_forget()
+                if getattr(self, "tts_panel", None) is not None:
+                    self.tts_panel.pack(fill="x", padx=14, pady=(2, 8))
+                self.rvc_row2.pack(fill="x", padx=14, pady=(0, 4),
+                                   after=self.engine_row)
+                self.rvc_note.pack(anchor="w", padx=14, pady=(0, 4),
+                                   after=self.rvc_row2)
+                self.vc_desc_label.configure(
+                    text="学習した声のモデルで、元の歌い方そのままに声を変えます。歌詞は元のまま変わりません。キーは選んだモデルの声の高さに自動で合います。")
+            else:
+                self.rvc_row2.pack_forget()
+                self.rvc_note.pack_forget()
+                if getattr(self, "tts_panel", None) is not None:
+                    self.tts_panel.pack_forget()
+                self.ref_title_label.pack(anchor="w", padx=14, pady=(2, 2),
+                                          before=self.trim_row)
+                self.ref_row_frame.pack(fill="x", padx=14,
+                                        before=self.trim_row)
+                self.ref_add_row.pack(fill="x", padx=14, pady=(4, 2),
+                                      before=self.trim_row)
+                self.ref_note_label.pack(anchor="w", padx=14, pady=(0, 4),
+                                         before=self.trim_row)
+                self.steps_row.pack(fill="x", padx=14, pady=2,
+                                    before=self.keyauto_row)
+                self.steps_note.pack(anchor="w", padx=14, pady=(0, 4),
+                                     before=self.keyauto_row)
+                self.whisper_row.pack(fill="x", padx=14, pady=2,
+                                      before=self.vc_btn_row)
+                self.whisper_note.pack(anchor="w", padx=14, pady=(0, 4),
+                                       before=self.vc_btn_row)
+                if getattr(self, "compare_btn", None) is not None:
+                    self.compare_btn.pack(side="left", padx=(8, 0))
+                if getattr(self, "compare_results", None) is not None:
+                    if not self.compare_results.winfo_manager():
+                        self.compare_results.pack(
+                            fill="x", padx=14, pady=(0, 10),
+                            after=self.vc_btn_row)
+                self.vc_desc_label.configure(
+                    text="元の歌い方そのままに、声だけを選んだ声に変えます。歌詞は元のまま変わりません。歌詞を変えたいときは「自分の歌声」で、変えたい歌詞で歌った録音を使ってね。変換には曲の長さくらい（5分の曲で約8分）かかります。")
+        except Exception:
+            pass
+        self._refresh_rvc_note()
+        self._refresh_tts_note()
+
+    def _refresh_tts_note(self):
+        """読み上げ欄の下の案内文を、VOICEVOX の有無で切り替える。"""
+        note = getattr(self, "tts_note", None)
+        if note is None:
+            return
+        try:
+            if voicevox_available():
+                note.configure(
+                    text="書いた文章を、学習した声で読み上げます")
+            else:
+                note.configure(
+                    text="読み上げ用の音声エンジン（VOICEVOX）が見つかりません")
+        except Exception:
+            pass
+
+    def _refresh_rvc_note(self):
+        """RVC 行の下の案内文を、使えるかどうかで切り替える。"""
+        note = getattr(self, "rvc_note", None)
+        if note is None:
+            return
+        try:
+            if not self.rvc_models:
+                note.configure(
+                    text="学習モデルがまだ入っていません。rvc_models フォルダに学習モデルを置くと使えます")
+            elif not os.path.exists(RVC_VENV_PY):
+                note.configure(
+                    text="RVC の実行環境が見つかりません（この PC では使えません）")
+            else:
+                note.configure(
+                    text="学習した声で変換します。「速さ・きれいさ」などの設定は使いません")
+        except Exception:
+            pass
+
+    def _rebuild_rvc_menu(self):
+        self._rvc_label2name = {m["display"]: m["name"]
+                                for m in self.rvc_models}
+        cur = next((m["display"] for m in self.rvc_models
+                    if m["name"] == self.rvc_model), None)
+        try:
+            if self.rvc_models:
+                self.rvc_menu.configure(
+                    values=[m["display"] for m in self.rvc_models],
+                    state="normal")
+                if cur:
+                    self.rvc_menu.set(cur)
+            else:
+                self.rvc_menu.configure(values=["（モデルがありません）"],
+                                        state="disabled")
+                self.rvc_menu.set("（モデルがありません）")
+        except Exception:
+            pass
+        self._refresh_rvc_note()
+
+    def _on_rvc_menu(self, label):
+        name = getattr(self, "_rvc_label2name", {}).get(label, "")
+        if name:
+            self._set_rvc_model(name)
+
+    def _set_rvc_model(self, name):
+        if name not in [m["name"] for m in self.rvc_models]:
+            return
+        self.rvc_model = name
+        self.settings["rvc_model"] = name
+        save_settings(self.settings)
+        try:
+            disp = next(m["display"] for m in self.rvc_models
+                        if m["name"] == name)
+            self.rvc_menu.set(disp)
+        except Exception:
+            pass
+        self._update_vc_title()
+
+    def _rvc_ready(self):
+        return bool(self.rvc_models) and os.path.exists(RVC_VENV_PY)
+
+    def _rvc_blocked(self):
+        """RVC が選ばれているのに使える状態でないとき True。
+        案内を出して呼び出し側に止めてもらう (落とさない)。"""
+        if getattr(self, "sing_engine", "seedvc") != "rvc":
+            return False
+        if self._rvc_ready():
+            return False
+        messagebox.showinfo(
+            "おとへん工房",
+            "学習モデルがまだ使える状態ではありません。\n"
+            "rvc_models フォルダに学習モデルを置くと使えます")
+        return True
+
     def _set_chime(self, v):
         self.chime = bool(v)
         self.settings["chime"] = self.chime
@@ -1240,15 +1523,58 @@ class App(_Base):
         for cv, b in getattr(self, "chime_buttons", {}).items():
             self._chip(b, cv == self.chime)
 
+    # ---------- モデル学習モード ----------
+    def _train_env_available(self):
+        """学習の実行環境 (rvc\\venv + Applio) があるかどうか。"""
+        applio_core = os.path.join(os.path.dirname(BASE), "rvc",
+                                   "Applio", "core.py")
+        return os.path.exists(RVC_VENV_PY) and os.path.exists(applio_core)
+
+    def _set_train_gender(self, v):
+        self.train_gender = v if v in ("female", "male") else "female"
+        self.settings["train_gender"] = self.train_gender
+        save_settings(self.settings)
+        for gv, b in getattr(self, "train_gender_buttons", {}).items():
+            self._chip(b, gv == self.train_gender)
+
+    def _set_train_epochs(self, v):
+        try:
+            v = int(v)
+        except Exception:
+            v = 150
+        self.train_epochs = v if v in (100, 150) else 150
+        self.settings["train_epochs"] = self.train_epochs
+        save_settings(self.settings)
+        for ev, b in getattr(self, "train_epochs_buttons", {}).items():
+            self._chip(b, ev == self.train_epochs)
+
+    def _refresh_train_note(self):
+        """学習パネルの案内文を、環境の有無で切り替える。
+        環境があるときは性別選択の意味 (読み上げの土台) を案内する。"""
+        note = getattr(self, "train_note", None)
+        if note is None:
+            return
+        try:
+            if self._train_env_available():
+                note.configure(
+                    text="読み上げのときの声の土台が、選んだ性別に合う方になります（女性→女の子の声／男性→男の人の声）")
+            else:
+                note.configure(
+                    text="学習の実行環境が見つかりません（この PC では学習できません）")
+        except Exception:
+            pass
+
     # ---------- 設定プリセット ----------
     def _preset_snapshot(self):
         """今の設定一式 (モード＋主な設定) をプリセット用に写す。"""
-        return {"mode": self.mode, "tone": self.tone, "format": self.fmt,
-                "key": self.key_shift, "sensitivity": self.sensitivity,
+        return {"mode": self.mode, "format": self.fmt,
+                "key": self.key_shift,
                 "sep_shifts": self.sep_shifts, "vc_source": self.vc_source,
                 "vc_trim": self.vc_trim, "vc_steps": self.vc_steps,
                 "whisper": self.whisper,
                 "vc_keyauto": self.vc_keyauto, "vc_clean": self.vc_clean,
+                "sing_engine": self.sing_engine,
+                "rvc_model": self.rvc_model,
                 "chime": self.chime}
 
     def _store_presets(self):
@@ -1332,22 +1658,23 @@ class App(_Base):
             self._set_vc_keyauto(bool(d["vc_keyauto"]))
         if "vc_clean" in d:
             self._set_vc_clean(bool(d["vc_clean"]))
+        if d.get("sing_engine") in ("seedvc", "rvc"):
+            self._set_sing_engine(d["sing_engine"])
+        if d.get("rvc_model"):
+            self._set_rvc_model(str(d["rvc_model"]))
         if "chime" in d:
             self._set_chime(bool(d["chime"]))
         if isinstance(d.get("key"), int):
             self._set_key(d["key"])
         if d.get("format") in ("mp3", "wav", "flac"):
             self._set_fmt(d["format"])
-        if d.get("sensitivity") in ("few", "normal", "many"):
-            self._set_sensitivity(d["sensitivity"])
         if d.get("sep_shifts") in ("1", "4"):
             self._set_sep_quality(d["sep_shifts"])
+        # 廃止したモード (ピアノ化など) を指す古いプリセットでも
+        # 落ちないよう、現行モードに無いものは読み飛ばす
         mode = d.get("mode")
         if mode in [m[0] for m in MODES]:
             self._set_mode(mode)
-            tones = dict(TONES.get(mode, []))
-            if d.get("tone") in tones:
-                self._set_tone(d["tone"])
         self._rebuild_preset_chips()
         self.status_label.configure(
             text=f"プリセット「{name}」を読み込みました")
@@ -1474,7 +1801,6 @@ class App(_Base):
         save_settings(self.settings)
         for kv, b in self.key_buttons.items():
             self._chip(b, kv == v)
-        self._schedule_rerender()
 
     def _set_fmt(self, v):
         self.fmt = v
@@ -1507,9 +1833,6 @@ class App(_Base):
         self.input_paths = [path]
         self.batch_queue = []
         self.batch_total = 0
-        self.render_source = None
-        self.render_source_key = None
-        self.rt_base = {}
         self.mix_vocal = None
         self.mix_accomp = None
         try:
@@ -1724,7 +2047,7 @@ class App(_Base):
             self.retry_btn.pack_forget()
         except Exception:
             pass
-        if kind in ("main", "vcprev", "vcmp"):
+        if kind in ("main", "vcprev", "vcmp", "tts"):
             try:
                 self.cancel_btn.configure(state="normal")
             except Exception:
@@ -1763,20 +2086,27 @@ class App(_Base):
             return
         if kind == "vcprev":
             self._vc_preview()
+        elif kind == "tts":
+            self._start_tts()
         else:
             self._start()
 
     def _settings_args(self):
-        return ["--tone", self.tone,
-                "--tempo", "100",
-                "--key", str(self.key_shift),
-                "--sensitivity", self.sensitivity]
+        # キーの高さは歌わせる側の手動キー (キー自動合わせOFFのとき
+        # Seed-VC / RVC の半音シフト) として今も使うので残している
+        return ["--key", str(self.key_shift)]
 
     def _start(self):
         if self.proc:
             return
         if not self.input_path:
             messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
+            return
+        if self.mode == "train":
+            # 学習は素材1つだけ使う (まとめて変換はしない)
+            self.batch_queue = []
+            self.batch_total = 0
+            self._launch_main()
             return
         if len(self.input_paths) > 1:
             self.batch_queue = list(self.input_paths[1:])
@@ -1786,14 +2116,62 @@ class App(_Base):
             self.batch_total = 0
         self._launch_main()
 
+    def _launch_train(self):
+        """モデル学習の開始: 環境とモデル名を確かめてから engine を回す。
+        同名モデルがあるときは上書き確認を出す (勝手に消さない)。"""
+        if not self._train_env_available():
+            messagebox.showinfo(
+                "おとへん工房",
+                "学習の実行環境が見つかりません（この PC では学習できません）")
+            return
+        name = self.train_name_entry.get().strip()
+        if not name:
+            messagebox.showinfo("おとへん工房",
+                                "モデルの名前を入れてね（英数字）")
+            return
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$", name):
+            messagebox.showinfo(
+                "おとへん工房",
+                "モデルの名前は英数字と _ - だけで、40文字までにしてね")
+            return
+        self.train_name = name
+        overwrite = 0
+        applio_logs = os.path.join(os.path.dirname(BASE), "rvc",
+                                   "Applio", "logs", name)
+        if name in [m["name"] for m in scan_rvc_models()] \
+                or os.path.isdir(applio_logs):
+            if not messagebox.askyesno(
+                    "おとへん工房",
+                    f"「{name}」という名前のモデルがもうあります。\n"
+                    "消して新しく学習し直しますか？"):
+                return
+            overwrite = 1
+        cmd = [VENV_PY, ENGINE, "--input", self.input_path,
+               "--mode", "train_rvc",
+               "--format", self.fmt, "--outdir", OUTDIR,
+               "--train-name", name,
+               "--train-gender", self.train_gender,
+               "--train-epochs", str(self.train_epochs),
+               "--train-overwrite", str(overwrite)]
+        if self._launch(cmd, "main"):
+            self.start_btn.configure(state="disabled", text="学習中…")
+            self.progress.set(0)
+            self.result_label.configure(text="")
+            self.status_label.configure(text="学習をはじめます…")
+
     def _launch_main(self):
         os.makedirs(OUTDIR, exist_ok=True)
         self._stop_sound()
+        if self.mode == "train":
+            self._launch_train()
+            return
         cmd = [VENV_PY, ENGINE, "--input", self.input_path,
                "--mode", self.mode,
                "--format", self.fmt, "--outdir", OUTDIR,
                "--shifts", self.sep_shifts] + self._settings_args()
         if self.mode == "zunda":
+            if self.sing_engine == "rvc" and self._rvc_blocked():
+                return
             cmd += ["--vc-source", self.vc_source,
                     "--vc-trim", "1" if self.vc_trim else "0",
                     "--vc-steps", str(self.vc_steps),
@@ -1801,9 +2179,13 @@ class App(_Base):
                     "--vc-clean", "1" if self.vc_clean else "0",
                     "--vc-name", self._current_vc_name(),
                     "--whisper", self.whisper]
-            ref = self._current_vc_ref()
-            if ref:
-                cmd += ["--vc-ref", ref]
+            if self.sing_engine == "rvc":
+                cmd += ["--zunda-engine", "rvc",
+                        "--rvc-model", self.rvc_model]
+            else:
+                ref = self._current_vc_ref()
+                if ref:
+                    cmd += ["--vc-ref", ref]
         if self._launch(cmd, "main"):
             self.start_btn.configure(state="disabled", text="変換中…")
             self.progress.set(0)
@@ -1824,6 +2206,8 @@ class App(_Base):
         if not self.input_path:
             messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
             return
+        if self.sing_engine == "rvc" and self._rvc_blocked():
+            return
         os.makedirs(OUTDIR, exist_ok=True)
         self._stop_sound()
         cmd = [VENV_PY, ENGINE, "--input", self.input_path,
@@ -1837,11 +2221,57 @@ class App(_Base):
                "--vc-clean", "1" if self.vc_clean else "0",
                "--vc-name", self._current_vc_name(),
                "--preview-sec", "30"] + self._settings_args()
-        ref = self._current_vc_ref()
-        if ref:
-            cmd += ["--vc-ref", ref]
+        if self.sing_engine == "rvc":
+            cmd += ["--zunda-engine", "rvc",
+                    "--rvc-model", self.rvc_model]
+        else:
+            ref = self._current_vc_ref()
+            if ref:
+                cmd += ["--vc-ref", ref]
         if self._launch(cmd, "vcprev"):
             self.status_label.configure(text="冒頭30秒を変換しています…")
+            self.progress.set(0)
+
+    def _start_tts(self):
+        """テキスト読み上げ: 書いた文章を学習モデルの声で読み上げ、
+        できたら自動で再生する。"""
+        if self.proc:
+            return
+        if getattr(self, "sing_engine", "seedvc") != "rvc":
+            return
+        if self._rvc_blocked():
+            return
+        if not voicevox_available():
+            messagebox.showinfo(
+                "おとへん工房",
+                "読み上げ用の音声エンジン（VOICEVOX）が見つかりません")
+            return
+        text = self.tts_box.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo("おとへん工房",
+                                "読み上げる文章を書いてね")
+            return
+        if len(text) > 2000:
+            messagebox.showinfo(
+                "おとへん工房",
+                "文章が長すぎます。2000文字までに分けて読み上げてね")
+            return
+        self.settings["tts_text"] = text
+        save_settings(self.settings)
+        os.makedirs(OUTDIR, exist_ok=True)
+        self._stop_sound()
+        tdir = os.path.join(BASE, "work", "tts_rvc")
+        os.makedirs(tdir, exist_ok=True)
+        tpath = os.path.join(tdir, "tts_text.txt")
+        with open(tpath, "w", encoding="utf-8") as f:
+            f.write(text)
+        cmd = [VENV_PY, ENGINE, "--mode", "tts_rvc",
+               "--format", self.fmt, "--outdir", OUTDIR,
+               "--rvc-model", self.rvc_model,
+               "--tts-text-file", tpath]
+        if self._launch(cmd, "tts"):
+            self.tts_btn.configure(state="disabled", text="読み上げ中…")
+            self.status_label.configure(text="読み上げを作っています…")
             self.progress.set(0)
 
     # ---------- 声の聴き比べ ----------
@@ -1874,7 +2304,6 @@ class App(_Base):
         dlg.title("声を聴き比べ")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
-        scale = 1.3 if self.large else 1.0
         self._label(dlg, "どの声で聴き比べる？", 16, "bold").pack(
             anchor="w", padx=18, pady=(14, 2))
         self._label(dlg,
@@ -1895,7 +2324,7 @@ class App(_Base):
             vars_[c["label"]] = v
             cb = ctk.CTkCheckBox(
                 dlg, text=c["label"], variable=v,
-                font=ctk.CTkFont(size=int(14 * scale)),
+                font=ctk.CTkFont(size=14),
                 fg_color=ACCENT, hover_color="#ff8fb8",
                 text_color=TEXT, corner_radius=8)
             cb.pack(anchor="w", padx=22, pady=3)
@@ -2031,36 +2460,9 @@ class App(_Base):
         if self.mode == "separate":
             self._sep_preview()
             return
-        if self.mode not in ("piano", "guitar"):
-            messagebox.showinfo(
-                "おとへん工房",
-                "試聴はピアノ化・ギター化・声と音楽を分けるのときに使えます")
-            return
-        if self.render_source and os.path.exists(self.render_source):
-            self._apply_rt()
-            return
-        if not self.input_path:
-            messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
-            return
-        self._stop_sound()
-        cmd = [VENV_PY, ENGINE, "--input", self.input_path,
-               "--mode", "preview"] + self._settings_args()
-        if self._launch(cmd, "preview"):
-            self.status_label.configure(text="試聴の準備をしています…")
-            self.progress.set(0)
-
-    def _schedule_rerender(self):
-        if getattr(self, "_rerender_job", None):
-            try:
-                self.after_cancel(self._rerender_job)
-            except Exception:
-                pass
-            self._rerender_job = None
-        if self.mode not in ("piano", "guitar"):
-            return
-        if not self.render_source:
-            return
-        self._rerender_job = self.after(250, self._apply_rt)
+        messagebox.showinfo(
+            "おとへん工房",
+            "試聴は「声と音楽を分ける」のときに使えます")
 
     def _sep_preview(self):
         """分離モードの試聴: 冒頭30秒を仮分離してミキサーで試せるようにする。"""
@@ -2093,43 +2495,6 @@ class App(_Base):
             self.mixer.pack(fill="x", pady=(12, 0))
         except Exception:
             pass
-
-    def _apply_rt(self):
-        """現在の設定を試聴音声へ即時反映する (リアルタイム編集)。"""
-        self._rerender_job = None
-        if self.mode not in ("piano", "guitar") or not self.render_source:
-            return
-        if not os.path.exists(self.render_source):
-            return
-        if self.proc:
-            self.rt_pending = True
-            return
-        tone = self.tone
-        base = self.rt_base.get(tone)
-        if not base or not os.path.exists(base):
-            workdir = os.path.dirname(self.render_source)
-            base = os.path.join(workdir, f"preview_base_{tone}.wav")
-            self.rt_base[tone] = base
-            cmd = [VENV_PY, ENGINE, "--mode", "render",
-                   "--midi", self.render_source, "--out", base,
-                   "--maxsec", "30", "--tone", tone,
-                   "--tempo", "100", "--key", "0"]
-            if self._launch(cmd, "rtbase"):
-                self.status_label.configure(text="試聴用の音を作っています…")
-            return
-        tempo = 100
-        key = self.key_shift
-        if tempo == 100 and key == 0:
-            self._play(base, loop=True)
-            self.status_label.configure(text="試聴中（ループ再生）")
-            return
-        workdir = os.path.dirname(self.render_source)
-        out = os.path.join(workdir, "preview_play.wav")
-        cmd = [VENV_PY, ENGINE, "--mode", "shift",
-               "--base", base, "--out", out,
-               "--tempo", str(tempo), "--key", str(key)]
-        if self._launch(cmd, "rtshift"):
-            self.status_label.configure(text="今の設定で鳴らし直しています…")
 
     def _schedule_mix(self):
         if getattr(self, "_mix_job", None):
@@ -2238,7 +2603,10 @@ class App(_Base):
                             pass
                     continue
                 if line == "__EXIT__":
-                    self.start_btn.configure(state="normal", text="変換スタート")
+                    self.start_btn.configure(
+                        state="normal",
+                        text="✦ 学習スタート" if self.mode == "train"
+                        else "✦ 変換スタート")
                     try:
                         self.cancel_btn.configure(state="disabled")
                     except Exception:
@@ -2264,6 +2632,13 @@ class App(_Base):
                                 text="聴き比べができました")
                             if not self.job_error and self.chime:
                                 self._play_chime()
+                    if finished == "tts":
+                        try:
+                            self.tts_btn.configure(
+                                state="normal", text="▶ 読み上げる")
+                        except Exception:
+                            pass
+                        self._show_recent_outputs()
                     if finished == "main" and self.mode == "separate" \
                             and batch_next is None:
                         self._setup_mixer()
@@ -2282,6 +2657,11 @@ class App(_Base):
                             self._show_mixer()
                             self.after(400, self._mix_preview)
                     if finished == "main":
+                        if self.mode == "train":
+                            # 学習でできたモデルを、再起動なしで
+                            # 歌わせる側のプルダウンに出す
+                            self.rvc_models = scan_rvc_models()
+                            self._rebuild_rvc_menu()
                         self._show_recent_outputs()
                         if batch_next is None and self.job_done_paths \
                                 and not self.job_error and self.chime:
@@ -2289,19 +2669,13 @@ class App(_Base):
                     self.job_kind = None
                     if batch_next is not None:
                         self.input_path = batch_next
-                        self.render_source = None
-                        self.render_source_key = None
-                        self.rt_base = {}
                         idx = self.batch_total - len(self.batch_queue)
                         self.file_label.configure(
                             text=f"まとめて変換中（{idx}/{self.batch_total}件目）: "
                                  f"{_ellipsis_mid(os.path.basename(batch_next), 44)}",
                             text_color=TEXT)
                         self.after(800, self._launch_main)
-                    if self.rt_pending:
-                        self.rt_pending = False
-                        self._apply_rt()
-                    elif self.mix_pending:
+                    if self.mix_pending:
                         self.mix_pending = False
                         self._mix_preview()
                 elif line.startswith("__PLAYWAV__ "):
@@ -2354,20 +2728,13 @@ class App(_Base):
                             self.progress.set(frac)
                     except ValueError:
                         pass
-                elif line.startswith("CACHED "):
-                    path = line[7:]
-                    if os.path.exists(path):
-                        self.render_source = path
-                        self.render_source_key = (self.input_path,
-                                                  self.sensitivity)
                 elif line.startswith("DONE "):
                     path = line[5:]
                     self.job_done_paths.append(path)
                     if self.job_kind == "sepprev":
                         self.status_label.configure(
                             text="試聴の準備ができました")
-                    elif self.job_kind in ("preview", "mix", "rtshift",
-                                           "vcprev"):
+                    elif self.job_kind in ("mix", "vcprev"):
                         self._play(path, loop=True)
                         if self.job_kind == "mix":
                             self.status_label.configure(
@@ -2375,17 +2742,14 @@ class App(_Base):
                         elif self.job_kind == "vcprev":
                             self.status_label.configure(
                                 text="試聴中（冒頭30秒・ループ）")
-                        else:
-                            self.status_label.configure(
-                                text="試聴中（ループ再生）")
-                    elif self.job_kind == "rtbase":
-                        tempo = 100
-                        if tempo == 100 and self.key_shift == 0:
-                            self._play(path, loop=True)
-                            self.status_label.configure(
-                                text="試聴中（ループ再生）")
-                        else:
-                            self.rt_pending = True
+                    elif self.job_kind == "tts":
+                        self._play(path, loop=False)
+                        self.status_label.configure(
+                            text="読み上げを再生しています")
+                        cur = self.result_label.cget("text")
+                        self.result_label.configure(
+                            text=(cur + "\n" if cur else "できたよ：\n") +
+                            os.path.basename(path))
                     else:
                         cur = self.result_label.cget("text")
                         self.result_label.configure(
@@ -2394,7 +2758,7 @@ class App(_Base):
                 elif line.startswith("ERROR "):
                     self.job_error = True
                     self.status_label.configure(text="エラー")
-                    if self.job_kind in ("main", "vcprev") \
+                    if self.job_kind in ("main", "vcprev", "tts") \
                             and not self.batch_total:
                         # 単発ジョブのエラーだけ「もう一度試す」を出す
                         self.last_failed = self.job_kind
