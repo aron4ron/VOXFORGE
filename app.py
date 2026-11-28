@@ -6,6 +6,7 @@
 """
 import datetime
 import glob
+import hashlib
 import json
 import math
 import os
@@ -14,9 +15,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+import webbrowser
 import winsound
 
 import customtkinter as ctk
@@ -39,8 +42,8 @@ ENGINE = os.path.join(BASE, "engine.py")
 OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
-# --- バージョンと更新チェック (GitHub Releases、通知のみ・自動更新はしない) ---
-APP_VERSION = "1.4.0"
+# --- バージョンと更新チェック (GitHub Releases) ---
+APP_VERSION = "1.5.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -75,15 +78,52 @@ def _fetch_latest_version():
         return None
 
 
+def _fetch_latest_release():
+    """最新リリースの情報を dict で返す。失敗時は None。
+
+    keys: version ('1.2.3' 形式)、asset_url / asset_size /
+    asset_digest ('sha256:...' 形式、無い場合は '')、html_url。
+    インストーラーのアセット (VOXFORGE_install.exe) が無い
+    リリースでは asset_url は '' になる。
+    例外を外に出さない (更新チェックが起動を妨げないための約束)。
+    """
+    try:
+        req = urllib.request.Request(
+            UPDATE_CHECK_URL,
+            headers={"User-Agent": f"VOXFORGE/{APP_VERSION}",
+                     "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = str(data.get("tag_name") or "").strip()
+        if not tag:
+            return None
+        info = {"version": tag.lstrip("vV"),
+                "asset_url": "", "asset_size": 0, "asset_digest": "",
+                "html_url": str(data.get("html_url") or "")}
+        for a in data.get("assets") or []:
+            if str(a.get("name") or "") == "VOXFORGE_install.exe":
+                info["asset_url"] = str(
+                    a.get("browser_download_url") or "")
+                try:
+                    info["asset_size"] = int(a.get("size") or 0)
+                except Exception:
+                    info["asset_size"] = 0
+                info["asset_digest"] = str(a.get("digest") or "")
+                break
+        return info
+    except Exception:
+        return None
+
+
 def _update_available():
     """APP_VERSION より新しいリリースがあればそのバージョン文字列
     ('1.2.3' 形式)、なければ None を返す。"""
-    latest = _fetch_latest_version()
-    if not latest:
+    info = _fetch_latest_release()
+    if not info:
         return None
     try:
-        if _version_tuple(latest) > _version_tuple(APP_VERSION):
-            return latest.strip().lstrip("vV")
+        if _version_tuple(info["version"]) > _version_tuple(APP_VERSION):
+            return info["version"]
     except Exception:
         pass
     return None
@@ -133,8 +173,9 @@ HOVER_BLUE = "#6395C9"
 STATUS_RED = "#FF6B6B"
 STATUS_ORANGE = "#FFB86B"
 
-# 2026-11-22 (v1.3.0): ピアノ化・ギター化・楽譜化モードは廃止した。
-# 2026-11-22 (v1.4.0): 「モデル学習」モードを追加。
+# 2026-11-22 (v1.3.0): ピアノ化・ギター化・楽譜化モードは Suzu の
+# 指示で廃止した。
+# 2026-11-22 (v1.4.0): Suzu の指示で「モデル学習」モードを追加。
 # アプリから RVC モデルを学習できる (性別を選ぶと読み上げの
 # 土台の声が合う方になる)。
 MODES = [
@@ -549,6 +590,7 @@ class App(_Base):
         self.mix_accomp = None
         self.msg_queue = queue.Queue()
         self._update_notified = False  # 更新通知は起動ごとに1回だけ
+        self._update_info = None  # 最新リリースの情報 (更新ダイアログ用)
         self.fonts = []  # (widget, base_size, weight)
 
         self.title(f"VOXFORGE v{APP_VERSION}")
@@ -1280,7 +1322,7 @@ class App(_Base):
         # --- 右: リアルタイム編集 ---
         prev = ctk.CTkFrame(col_c, fg_color=PANEL2, border_color=BORDER,
                             border_width=2, corner_radius=24)
-        # 2026-11-27: 「リアルタイム編集」は GUI から削除。
+        # 2026-11-27: 「リアルタイム編集」は Suzu の指示で GUI から削除。
         # パネルは生成するが二度と表示しない (エンジン側は到達不能で残置)。
         self.rt_panel = prev
         self._label(prev, "リアルタイム編集", 17, "bold").pack(
@@ -1486,7 +1528,7 @@ class App(_Base):
             self._chip(b, qv == self.sep_shifts)
 
     def _set_vc_source(self, v):
-        # 2026-11-27: 「① どっちを変換する？」は削除。
+        # 2026-11-27: 「① どっちを変換する？」は Suzu の指示で削除。
         # 変換対象は標準の「元の曲」(song) に固定する (設定/プリセット
         # 経由でも変わらない)。
         v = "song"
@@ -3201,11 +3243,173 @@ class App(_Base):
         """起動時の更新チェック (バックグラウンド)。新しい版が
         見つかった時だけキュー経由で1回通知する。失敗時は無言。"""
         try:
-            ver = _update_available()
-            if ver:
-                self.msg_queue.put(f"__UPDATE__ {ver}")
+            info = _fetch_latest_release()
+            if info and _version_tuple(info["version"]) > \
+                    _version_tuple(APP_VERSION):
+                self._update_info = info
+                self.msg_queue.put(f"__UPDATE__ {info['version']}")
         except Exception:
             pass
+
+    def _show_update_dialog(self, ver):
+        """更新通知ダイアログ。「今すぐ更新」でインストーラーを
+        ダウンロードして起動し、アプリは終了する。"""
+        info = getattr(self, "_update_info", None) or {}
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("VOXFORGE")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._label(dlg, "新しいバージョンがあります", 17, "bold").pack(
+            anchor="w", padx=18, pady=(14, 2))
+        self._label(
+            dlg,
+            f"v{ver} が公開されています。"
+            f"今のバージョンは v{APP_VERSION} です。",
+            13, "normal", SUB, wraplength=440).pack(
+            anchor="w", padx=18, pady=(2, 6))
+        status = self._label(dlg, "", 12, "normal", SUB, wraplength=440)
+        status.pack(anchor="w", padx=18, pady=(0, 4))
+        bar = ctk.CTkProgressBar(dlg, width=452, progress_color=ACCENT)
+        bar.set(0)
+        bar.pack(anchor="w", padx=18, pady=(0, 6))
+        brow = ctk.CTkFrame(dlg, fg_color=BG)
+        brow.pack(fill="x", padx=18, pady=(2, 14))
+        busy = getattr(self, "proc", None) is not None
+        state = {"finished": False, "ok": False, "done": 0, "total": 0,
+                 "path": "", "error": ""}
+        if info.get("asset_url"):
+            upd_btn = ctk.CTkButton(
+                brow, text="今すぐ更新", fg_color=ACCENT, width=130,
+                state="disabled" if busy else "normal")
+            upd_btn.pack(side="left")
+            if busy:
+                status.configure(
+                    text="変換中は更新できません。"
+                         "終わってから起動し直すと、また通知が出ます。")
+        else:
+            upd_btn = None
+            status.configure(
+                text="GitHub のリリースページから入手できます。")
+            page_btn = ctk.CTkButton(
+                brow, text="リリースページを開く", fg_color=ACCENT,
+                width=170,
+                command=lambda: webbrowser.open(
+                    info.get("html_url") or
+                    "https://github.com/aron4ron/VOXFORGE/releases"))
+            page_btn.pack(side="left")
+        later_btn = ctk.CTkButton(
+            brow, text="後で", fg_color=PANEL, width=90,
+            command=dlg.destroy)
+        later_btn.pack(side="left", padx=(10, 0))
+        dlg.geometry("490x235")
+        dlg.lift()
+        dlg.focus_force()
+
+        def _poll():
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except Exception:
+                return
+            if state["finished"]:
+                if state["ok"]:
+                    status.configure(
+                        text="ダウンロードが完了しました。"
+                             "インストーラーを起動します…")
+                    dlg.after(900, lambda: self._launch_update_installer(
+                        state["path"]))
+                else:
+                    status.configure(
+                        text="ダウンロードに失敗しました。ネット接続を"
+                             "確認して、起動し直すとまた通知が出ます。")
+                    if upd_btn is not None:
+                        upd_btn.configure(state="normal")
+                    later_btn.configure(text="閉じる")
+                return
+            total = state["total"]
+            done = state["done"]
+            if total > 0:
+                bar.set(min(1.0, done / total))
+                status.configure(
+                    text=f"ダウンロード中… {done / 1048576:.0f} MB / "
+                         f"{total / 1048576:.0f} MB")
+            dlg.after(200, _poll)
+
+        def _start():
+            if upd_btn is not None:
+                upd_btn.configure(state="disabled")
+            later_btn.configure(state="disabled")
+            status.configure(text="ダウンロード中…")
+            threading.Thread(
+                target=self._update_dl_worker, args=(info, state),
+                daemon=True).start()
+            dlg.after(200, _poll)
+
+        if upd_btn is not None:
+            upd_btn.configure(command=_start)
+
+    def _update_dl_worker(self, info, state):
+        """インストーラーを一時フォルダへダウンロードし、サイズと
+        SHA-256 (リリース情報にあれば) を検証する。"""
+        try:
+            tmpdir = os.path.join(tempfile.gettempdir(), "VOXFORGE_update")
+            os.makedirs(tmpdir, exist_ok=True)
+            path = os.path.join(tmpdir, "VOXFORGE_install.exe")
+            req = urllib.request.Request(
+                info["asset_url"],
+                headers={"User-Agent": f"VOXFORGE/{APP_VERSION}"})
+            total = 0
+            try:
+                total = int(info.get("asset_size") or 0)
+            except Exception:
+                total = 0
+            done = 0
+            h = hashlib.sha256()
+            with urllib.request.urlopen(req, timeout=30) as resp, \
+                    open(path, "wb") as f:
+                if not total:
+                    try:
+                        total = int(resp.headers.get("Content-Length")
+                                    or 0)
+                    except Exception:
+                        total = 0
+                state["total"] = total
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    h.update(chunk)
+                    done += len(chunk)
+                    state["done"] = done
+            if total and done != total:
+                raise IOError("ダウンロードサイズが一致しません")
+            dg = str(info.get("asset_digest") or "")
+            if dg.startswith("sha256:") and \
+                    h.hexdigest().lower() != dg.split(":", 1)[1].lower():
+                raise IOError("ダウンロード内容の検証に失敗しました")
+            state["path"] = path
+            state["ok"] = True
+        except Exception as e:
+            state["error"] = str(e)
+        finally:
+            state["finished"] = True
+
+    def _launch_update_installer(self, path):
+        """インストーラーを起動してアプリを終了する (上書き更新の
+        ため、実行中 exe のロックを外す)。"""
+        try:
+            subprocess.Popen([path])
+        except Exception:
+            pass
+        self.after(600, self._exit_for_update)
+
+    def _exit_for_update(self):
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        os._exit(0)
 
     def _poll_queue(self):
         if self.job_started:
@@ -3235,10 +3439,7 @@ class App(_Base):
                         except Exception:
                             pass
                         try:
-                            messagebox.showinfo(
-                                "VOXFORGE",
-                                f"新しいバージョン v{ver} があります。\n"
-                                "GitHub のリリースページから入手できます。")
+                            self._show_update_dialog(ver)
                         except Exception:
                             pass
                     continue
