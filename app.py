@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""おとへん工房 - GUI アプリ
+"""VOXFORGE - GUI アプリ
 
 大きな文字・高コントラスト・少ないステップを優先した画面。
 変換処理は engine.py を venv の Python でサブプロセス実行する。
@@ -113,23 +113,25 @@ def _apply_dwm_round(win):
         pass
 
 
-BG = "#140a24"
-PANEL = "#241239"
-PANEL2 = "#1b0e30"
-BORDER = "#5b2a86"
-TEXT = "#f5f7fa"
-SUB = "#d3c8ee"
-ACCENT = "#ff4d8d"
-BLUE = "#2fd4f2"
-GREEN = "#3ddc97"
-GREEN_TEXT = "#06270f"
-
-# 背景ビスタ帯の空グラデーション (上→水平線), ゆっくり漂わせる3色組
-_VISTA_SKIES = [
-    ["#2a1150", "#4a1660", "#7a1e63", "#b03068", "#e0516a", "#ff7a59"],
-    ["#31135a", "#551a66", "#86236a", "#ba356c", "#e85c70", "#ff8a5f"],
-    ["#241046", "#42125a", "#6d1a5e", "#a52b64", "#d64766", "#f27055"],
-]
+# VOXFORGE theme (2026-11-27): gray base, white text, minimal blue accent.
+# Status colors: green = installed/OK, red = not installed/error,
+# orange = partial/failed.
+BG = "#2E2E2E"
+PANEL = "#3A3A3A"
+PANEL2 = "#333333"
+BORDER = "#565656"
+TEXT = "#F5F5F5"
+SUB = "#C9C9C9"
+ACCENT = "#4A7FB5"
+BLUE = "#4A7FB5"
+GREEN = "#5FD68A"
+GREEN_TEXT = "#06270F"
+BTN_BG = "#454545"
+BTN_BORDER = "#5F5F5F"
+ENTRY_BG = "#242424"
+HOVER_BLUE = "#6395C9"
+STATUS_RED = "#FF6B6B"
+STATUS_ORANGE = "#FFB86B"
 
 # 2026-11-22 (v1.3.0): ピアノ化・ギター化・楽譜化モードは廃止した。
 # 2026-11-22 (v1.4.0): 「モデル学習」モードを追加。
@@ -137,13 +139,13 @@ _VISTA_SKIES = [
 # 土台の声が合う方になる)。
 MODES = [
     ("separate", "声と音楽を分ける", "歌声と伴奏に切り離す"),
-    ("zunda", "声を変えて歌わせる", "ずんだもん以外の声も選べます"),
-    ("train", "声のモデルを学習する", "録音から新しい声のモデルを作ります"),
+    ("zunda", "声を変えて歌わせる", "好きな声で歌わせる"),
+    ("train", "声のモデルを学習する", "録音から声のモデルを作る"),
 ]
-# ウィンドウの高さ (最下部のビスタ帯 76px を含む)。文字 1.0倍固定で
+# ウィンドウの高さ。文字 1.0倍固定で
 # 実測した必要高さ: 分離 723 / 歌わせる RVC 863 / 歌わせる Seed-VC 914
 # (test_v13_gui.py の NEED 計測)。最大の Seed-VC に余裕を持たせた値。
-WIN_H = 936
+WIN_H = 1000
 AUDIO_EXTS = [("音楽・動画ファイル",
                "*.mp3 *.wav *.m4a *.flac *.ogg *.mp4 *.mov *.mkv *.webm"),
               ("すべてのファイル", "*.*")]
@@ -216,6 +218,166 @@ def voicevox_available():
         or os.path.isdir(os.path.join(BASE, "voicevox_engine"))
 
 
+# --- 追加セットアップ (配布版インストーラーのエンジン構築と連携) ---
+# 導入先ルートは exe のあるフォルダ (otohen) の 1 つ上。インストーラーは
+# {root}\setup\setup_engines.ps1 で工程を進め、完了マーカーを
+# {root}\setup\state\<工程>.done に、ダウンロード進捗を
+# {root}\setup\progress.txt に残す。アプリはここから未導入の機能を
+# あとから入れられるようにする (インストーラー再実行の代わり)。
+SETUP_ROOT = os.path.dirname(BASE)
+SETUP_DIR = os.path.join(SETUP_ROOT, "setup")
+SETUP_SCRIPT = os.path.join(SETUP_DIR, "setup_engines.ps1")
+SETUP_STATE_DIR = os.path.join(SETUP_DIR, "state")
+SETUP_PROGRESS_PATH = os.path.join(SETUP_DIR, "progress.txt")
+SETUP_LOG_PATH = os.path.join(SETUP_DIR, "install.log")
+
+SETUP_STEP_LABELS = {
+    "python": "Python 3.12 の準備",
+    "venv": "変換エンジン（分離など）の構築",
+    "vc_venv": "Seed-VC の変換環境の構築",
+    "vc_bin": "ffmpeg の準備",
+    "voicevox": "VOICEVOX エンジンのダウンロードと展開",
+    "applio": "RVC（Applio）のダウンロード",
+    "rvc_venv": "RVC の変換環境の構築",
+    "rvc_models_dl": "RVC ベースモデルのダウンロード",
+}
+
+# 表示用の容量はインストーラーの表記 (11.2 GB / +10.5 GB / +10.3 GB) に合わせる
+SETUP_GROUPS = [
+    {"key": "engine", "title": "分離・読み上げエンジン",
+     "size": "約 11.2 GB",
+     "desc": "曲を「歌声」と「伴奏」に分ける機能（Demucs）と、文章を読み上げる機能（VOICEVOX）が使えるようになります",
+     "steps": ["python", "venv", "voicevox"]},
+    {"key": "seedvc", "title": "キャラクターに歌わせる（ずんだもん等）",
+     "size": "約 10.5 GB",
+     "desc": "短い声のサンプルを元に、ずんだもん等のキャラクターの声で曲を歌わせる機能です（参照ボイス方式／Seed-VC）",
+     "steps": ["vc_venv", "vc_bin"]},
+    {"key": "rvc", "title": "学習モデルで歌わせる（RVC）",
+     "size": "約 10.3 GB",
+     "desc": "自分で学習させた声のモデルで歌わせたり、声のモデルを作ったりする機能です",
+     "steps": ["applio", "rvc_venv", "rvc_models_dl"]},
+]
+
+
+def setup_available():
+    """インストーラーのセットアップ一式がこの環境にあるかどうか。
+    setup フォルダが無い環境 (自前で組んだ環境など) では False になり、
+    追加セットアップは「不要」の案内だけを出す。"""
+    return os.path.isfile(SETUP_SCRIPT)
+
+
+def _setup_step_done(step):
+    """工程が終わっているかを、完了マーカーと実物の両方で判定する。"""
+    if os.path.exists(os.path.join(SETUP_STATE_DIR, step + ".done")):
+        return True
+    root = SETUP_ROOT
+    if step == "python":
+        if os.path.exists(os.path.join(root, "python312", "python.exe")):
+            return True
+        # 既存の Python 3.12 を流用した場合はパスが保存されている
+        try:
+            with open(os.path.join(SETUP_STATE_DIR, "python_path.txt"),
+                      encoding="utf-8", errors="ignore") as f:
+                lines = f.read().strip().splitlines()
+            return bool(lines) and os.path.exists(lines[0].strip())
+        except Exception:
+            return False
+    if step == "venv":
+        return os.path.exists(VENV_PY)
+    if step == "vc_venv":
+        return os.path.exists(os.path.join(
+            BASE, "vc_venv", "Scripts", "python.exe"))
+    if step == "vc_bin":
+        return os.path.exists(os.path.join(BASE, "vc_bin", "ffmpeg.exe"))
+    if step == "voicevox":
+        try:
+            return bool(glob.glob(os.path.join(
+                BASE, "voicevox_engine_gpu", "**", "run.exe"),
+                recursive=True))
+        except Exception:
+            return voicevox_available()
+    if step == "applio":
+        return os.path.exists(os.path.join(root, "rvc", "Applio",
+                                           "core.py"))
+    if step == "rvc_venv":
+        return os.path.exists(RVC_VENV_PY)
+    if step == "rvc_models_dl":
+        return os.path.exists(os.path.join(
+            root, "rvc", "Applio", "rvc", "models", "predictors",
+            "rmvpe.pt"))
+    return False
+
+
+def _setup_group_done(group):
+    return all(_setup_step_done(s) for s in group["steps"])
+
+
+def rvc_env_installed():
+    """RVC の実行環境が入っているか。ヘッダーのステータス表示は
+    この判定に統一する (追加セットアップの RVC グループ検出と
+    完全に同じ基準: setup\\state の .done マーカーか、実物の
+    Applio core.py / rvc venv / rmvpe.pt のどちらか)。
+    配置は {root}\\rvc 前提で、配布レイアウト ({app}\\rvc) でも
+    自前レイアウト (C:\\Users\\aron\\rvc) でも同じ相対位置になる。
+    以前ヘッダーは「学習モデルが1つ以上あること」まで要求して
+    いたため、環境だけ入れてモデル未配置の環境では追加
+    セットアップ側 (導入済み) と食い違って未導入表示になった。"""
+    for g in SETUP_GROUPS:
+        if g["key"] == "rvc":
+            return _setup_group_done(g)
+    return False
+
+
+def _setup_group_state(group):
+    """グループの導入状態を "done" / "partial" / "none" で返す。
+    追加セットアップのカード表示と同じ判定 (工程ごとの
+    _setup_step_done の結果だけで決める)。ヘッダーの状態ドットも
+    これを使い、表示する場所によって判定が食い違わないように
+    する。python 工程は、venv が構築済みなら実質完了として扱う
+    (venv の存在自体が Python があった証拠になるためで、
+    セットアップ一式の無い自前環境でも状態が正しく出る)。"""
+    done = {s: _setup_step_done(s) for s in group["steps"]}
+    if "python" in done and not done["python"] and done.get("venv"):
+        done["python"] = True
+    flags = list(done.values())
+    if all(flags):
+        return "done"
+    if any(flags):
+        return "partial"
+    return "none"
+
+
+def _setup_last_failed_steps():
+    """install.log から、まだ成功で上書きされていない失敗工程を集める。
+    セットアップは工程ごとに STEP OK / STEP FAILED をログに残すので、
+    各工程について最後に現れた結果が失敗なら、その工程を返す。"""
+    failed = {}
+    try:
+        with open(SETUP_LOG_PATH, encoding="utf-8",
+                  errors="ignore") as f:
+            lines = f.read().splitlines()
+    except Exception:
+        return failed
+    for line in lines:
+        m = re.search(r"STEP (OK|FAILED): (\S+)", line)
+        if not m:
+            continue
+        if m.group(1) == "FAILED":
+            failed[m.group(2)] = True
+        else:
+            failed.pop(m.group(2), None)
+    return failed
+
+
+def _fmt_kb(kb):
+    """progress.txt の KB 値を表示用に整える (インストーラーと同じ表記)。"""
+    if kb >= 1048576:
+        return f"{kb / 1048576:.2f} GB"
+    if kb >= 1024:
+        return f"{kb / 1024:.1f} MB"
+    return f"{kb:.0f} KB"
+
+
 def load_settings():
     try:
         with open(SETTINGS_PATH, encoding="utf-8") as f:
@@ -238,6 +400,60 @@ if _DND:
 else:
     class _Base(ctk.CTk):
         pass
+
+
+
+# ---------- splash screen ----------
+# The logo is drawn by draw_splash_logo() alone so the artwork can be
+# swapped later without touching the animation/timing code.
+SPLASH_BG = "#101012"
+SPLASH_W, SPLASH_H = 660, 380
+
+
+def _mix(hexcol, target, f):
+    """Blend hexcol toward target (0..1)."""
+    a = [int(hexcol[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(target[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{int(x + (y - x) * f):02x}" for x, y in zip(a, b))
+
+
+def draw_splash_logo(cv, phase):
+    """Placeholder logo: dark background, a soft halo, and a metallic
+    wordmark that fades in. `phase` is 0..1 over the splash duration.
+    No tagline, no waveform (logo direction is still being decided)."""
+    cv.delete("all")
+    cx, cy = SPLASH_W // 2, SPLASH_H // 2 - 16
+    # soft halo behind the wordmark
+    halo = min(1.0, phase * 1.6)
+    for i in range(7, 0, -1):
+        r = 46 + i * 30
+        col = _mix(SPLASH_BG, "#54431F", halo * 0.22 * (8 - i) / 7)
+        cv.create_oval(cx - r * 1.9, cy - r, cx + r * 1.9, cy + r,
+                       outline="", fill=col)
+    # metallic wordmark: dark base offset + light face, fading in
+    fade = min(1.0, phase * 2.2)
+    face = _mix(SPLASH_BG, "#F3DA9E", fade)
+    mid = _mix(SPLASH_BG, "#A8823F", fade)
+    dark = _mix(SPLASH_BG, "#0C0C0C", fade)
+    font = ("Segoe UI", 46, "bold")
+    cv.create_text(cx + 2, cy + 3, text="VOXFORGE", font=font, fill=dark)
+    cv.create_text(cx, cy + 1, text="VOXFORGE", font=font, fill=mid)
+    cv.create_text(cx, cy, text="VOXFORGE", font=font, fill=face)
+    # shine sweep across the letters
+    if 0.25 < phase < 0.95:
+        sx = cx - 240 + (phase - 0.25) / 0.7 * 480
+        cv.create_polygon(sx, cy - 44, sx + 26, cy - 44, sx + 6, cy + 44,
+                          sx - 20, cy + 44, fill="#FFFFFF", outline="",
+                          stipple="gray25")
+    cv.create_text(cx, SPLASH_H - 64, text="起動中… エンジンを準備しています",
+                   font=("Segoe UI", 11), fill=_mix(SPLASH_BG, "#B9BEC4", fade))
+    cv.create_text(cx, SPLASH_H - 40, text=f"VOXFORGE v{APP_VERSION}",
+                   font=("Segoe UI", 10), fill=_mix(SPLASH_BG, "#8A9096", fade))
+    # thin progress line
+    tx0, tx1, ty = 90, SPLASH_W - 90, SPLASH_H - 18
+    cv.create_rectangle(tx0, ty, tx1, ty + 3, outline="", fill="#333333")
+    cv.create_rectangle(tx0, ty, tx0 + (tx1 - tx0) * phase, ty + 3,
+                        outline="", fill="#D8B674")
 
 
 class App(_Base):
@@ -323,21 +539,27 @@ class App(_Base):
         self.batch_total = 0
         self.proc = None
         self.job_kind = None
+        self.setup_running = False  # 追加セットアップ実行中フラグ
+        self._setup_dlg = None      # 追加セットアップのダイアログ
+        self._setup_run = None      # 実行中のセットアップの状態 dict
+        self._setup_ui = {}         # ダイアログ内のグループ別ウィジェット
         self.mix_pending = False
         self._mix_job = None
         self.mix_vocal = None
         self.mix_accomp = None
         self.msg_queue = queue.Queue()
         self._update_notified = False  # 更新通知は起動ごとに1回だけ
-        self._vista_phase = 0.0      # 背景ビスタのアニメーション位相
-        self._vista_scene_w = 0      # ビスタ描画済みの幅 (0=未描画)
-        self._vista_sky_idx = -1     # 空パレットの現在位置
         self.fonts = []  # (widget, base_size, weight)
 
-        self.title(f"♪ おとへん工房 v{APP_VERSION}")
+        self.title(f"VOXFORGE v{APP_VERSION}")
+        try:
+            _ico = os.path.join(BASE, "voxforge.ico")
+            if os.path.exists(_ico):
+                self.iconbitmap(_ico)
+        except Exception:
+            pass
         # 2026-11-22 (v1.3.0): 文字は通常 (1.0倍) 固定になり、モードも
         # 2つに減ったので、1.0倍・全モードでの実測に合わせて再設定。
-        # 最下部の風景ビスタ帯 (76px) を含む。
         win_h = WIN_H
         self.minsize(1240, win_h)
         try:
@@ -350,6 +572,8 @@ class App(_Base):
             self.geometry(f"1360x{win_h}")
         self.configure(fg_color=BG)
         ctk.set_appearance_mode("dark")
+        # Show the splash first; the main window appears when it ends.
+        self.withdraw()
 
         self._build()
         self._apply_mode()
@@ -373,10 +597,106 @@ class App(_Base):
         # 更新チェックは裏で静かに行う (失敗しても通常起動)
         threading.Thread(target=self._update_check_worker,
                          daemon=True).start()
-        self.after(350, self._vista_tick)
+        self._show_splash()
         # 外枠の角丸を DWM に明示指定 (ウィンドウ表示後に hwnd が確定する)
         self.after(150, lambda: _apply_dwm_round(self))
         self.after(900, lambda: _apply_dwm_round(self))
+
+
+    # ---------- splash ----------
+    def _show_splash(self):
+        """Borderless splash, about 1.9 s. Click or any key skips.
+        Prefers the pre-rendered gold frames in splash_frames/ (the
+        champagne-gold logo decided 2026-11-27); falls back to the
+        canvas renderer in draw_splash_logo() when they are missing."""
+        try:
+            sp = ctk.CTkToplevel(self)
+        except Exception:
+            self.deiconify()
+            return
+        self._splash = sp
+        self._splash_t0 = time.time()
+        try:
+            sp.overrideredirect(True)
+        except Exception:
+            pass
+        sp.configure(fg_color=SPLASH_BG)
+        try:
+            sw, sh = sp.winfo_screenwidth(), sp.winfo_screenheight()
+            sp.geometry(f"{SPLASH_W}x{SPLASH_H}"
+                        f"+{(sw - SPLASH_W) // 2}+{(sh - SPLASH_H) // 2}")
+        except Exception:
+            sp.geometry(f"{SPLASH_W}x{SPLASH_H}")
+        self._splash_frames = []
+        self._splash_label = None
+        self._splash_cv = None
+        try:
+            fdir = os.path.join(BASE, "splash_frames")
+            for i in range(22):
+                p = os.path.join(fdir, f"frame_{i:02d}.png")
+                if os.path.exists(p):
+                    self._splash_frames.append(tk.PhotoImage(file=p))
+        except Exception:
+            self._splash_frames = []
+        if self._splash_frames:
+            lb = tk.Label(sp, image=self._splash_frames[0], bd=0,
+                          highlightthickness=0, bg=SPLASH_BG)
+            lb.pack()
+            self._splash_label = lb
+        else:
+            cv = tk.Canvas(sp, width=SPLASH_W, height=SPLASH_H,
+                           bg=SPLASH_BG, highlightthickness=0, bd=0)
+            cv.pack()
+            self._splash_cv = cv
+        sp.bind("<Button-1>", lambda e: self._end_splash())
+        sp.bind("<Key>", lambda e: self._end_splash())
+        try:
+            sp.focus_force()
+        except Exception:
+            pass
+        self._splash_tick()
+
+    def _splash_tick(self):
+        sp = getattr(self, "_splash", None)
+        if sp is None:
+            return
+        try:
+            if not sp.winfo_exists():
+                self._splash = None
+                return
+        except Exception:
+            self._splash = None
+            return
+        el = time.time() - self._splash_t0
+        phase = min(1.0, el / 1.9)
+        try:
+            if self._splash_frames and self._splash_label is not None:
+                idx = min(len(self._splash_frames) - 1,
+                          int(phase * len(self._splash_frames)))
+                self._splash_label.configure(
+                    image=self._splash_frames[idx])
+            elif self._splash_cv is not None:
+                draw_splash_logo(self._splash_cv, phase)
+        except Exception:
+            pass
+        if phase >= 1.0:
+            self._end_splash()
+        else:
+            self.after(30, self._splash_tick)
+
+    def _end_splash(self):
+        sp = getattr(self, "_splash", None)
+        self._splash = None
+        if sp is not None:
+            try:
+                sp.destroy()
+            except Exception:
+                pass
+        try:
+            self.deiconify()
+            self.lift()
+        except Exception:
+            pass
 
     # ---------- UI 構築 ----------
     def _font(self, widget, size, weight="normal"):
@@ -390,137 +710,210 @@ class App(_Base):
         return lb
 
     def _build(self):
-        # タイトルバー
-        head = ctk.CTkFrame(self, fg_color="#241239", corner_radius=0)
+        # ----- header: wordmark (left), env status + actions (right) -----
+        head = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
         head.pack(fill="x")
-        title = self._label(head, "♪ おとへん工房 🌴", 22, "bold")
-        title.pack(side="left", padx=18, pady=10)
+        hleft = ctk.CTkFrame(head, fg_color=PANEL)
+        hleft.pack(side="left", padx=18, pady=10)
+        # Header logo: pre-rendered champagne-gold wordmark (transparent
+        # PNG, same artwork direction as the splash). Falls back to a
+        # plain text wordmark when the file is missing.
+        self._logo_img = None
+        try:
+            _lp = os.path.join(BASE, "logo_header.png")
+            if os.path.exists(_lp):
+                from PIL import Image as _PILImage
+                _im = _PILImage.open(_lp)
+                self._logo_img = ctk.CTkImage(
+                    light_image=_im, dark_image=_im, size=(216, 44))
+                ctk.CTkLabel(hleft, image=self._logo_img, text="").pack(
+                    side="left")
+            else:
+                raise FileNotFoundError(_lp)
+        except Exception:
+            self._label(hleft, "VOXFORGE", 24, "bold").pack(side="left")
+        self._label(hleft, f"v{APP_VERSION}", 11, "normal", SUB).pack(
+            side="left", padx=(10, 0), pady=(18, 0))
+        self.setup_btn = ctk.CTkButton(
+            head, text="\u2699 追加セットアップ", width=190, height=38,
+            corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._open_setup)
+        self.setup_btn.pack(side="right", padx=(0, 10), pady=10)
+        self.fonts.append((self.setup_btn, 13, "bold"))
         self.play_latest_btn = ctk.CTkButton(
-            head, text="▶ 最新の出力を再生", width=224, height=38, corner_radius=18,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
-            command=self._play_latest)
-        self.play_latest_btn.pack(side="right", padx=8, pady=8)
+            head, text="\u25b6 最新の出力を再生", width=200, height=38,
+            corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._play_latest)
+        self.play_latest_btn.pack(side="right", padx=(0, 6), pady=10)
         self.fonts.append((self.play_latest_btn, 14, "bold"))
+        # グループごとの導入状態ドット。追加セットアップの
+        # グループ分けと一致させ (分離 / キャラ歌唱 / RVC)、
+        # 判定は _setup_group_state に統一する。色はカードと
+        # 同じ仕様: 導入済み=緑 / 一部完了・失敗=オレンジ /
+        # 未導入=赤。短いラベル+ドットだけの省スペース表示。
+        self.env_status_labels = {}
+        _st_color = {"done": GREEN, "partial": STATUS_ORANGE,
+                     "none": STATUS_RED}
+        _st_short = {"engine": "分離", "seedvc": "キャラ歌唱",
+                     "rvc": "RVC"}
+        for g in reversed(SETUP_GROUPS):
+            key = g["key"]
+            try:
+                st = _setup_group_state(g)
+            except Exception:
+                st = "none"
+            lbl = self._label(head, "\u25cf " + _st_short.get(key, key),
+                              12, "bold", _st_color[st])
+            lbl.pack(side="right", padx=(0, 8))
+            self.env_status_labels[key] = lbl
 
-        # 背景ビスタ帯 (夕焼け・ヤシ・波) — ウィンドウ最下部の細い帯。
-        # パネル類には一切干渉しない (帯は body の外側に確保する)。
-        self.vista = tk.Canvas(self, height=76, bg="#140a24",
-                               highlightthickness=0, bd=0)
-        self.vista.pack(side="bottom", fill="x")
-
-        body = ctk.CTkFrame(self, fg_color=BG)
-        body.pack(fill="both", expand=True, padx=10, pady=8)
-
-        # ファイル選択 (横一列バー)
-        drop = ctk.CTkFrame(body, fg_color=PANEL2, border_color="#ff4d8d",
-                            border_width=2, corner_radius=24)
-        drop.pack(fill="x", pady=(0, 4))
-        self.drop_frame = drop
-        dtext = ctk.CTkFrame(drop, fg_color=PANEL2)
-        dtext.pack(side="left", padx=16, pady=8)
-        self._label(dtext, "音楽・動画ファイルを選んでね", 17, "bold").pack(anchor="w")
-        self._label(dtext, "ここにドラッグ＆ドロップでもOK（MP3 / WAV / MP4 など・複数まとめて変換もできます）",
-                    12, "normal", SUB).pack(anchor="w")
-        pick = ctk.CTkButton(drop, text="ファイルを選ぶ", height=46, width=210,
-                             fg_color=BLUE, text_color="#07303c",
-                             hover_color="#6fe5f8", corner_radius=20,
-                             font=ctk.CTkFont(size=16, weight="bold"),
-                             command=self._pick_file)
-        pick.pack(side="right", padx=16, pady=10)
-        self.fonts.append((pick, 16, "bold"))
-        self.file_label = self._label(body, "まだファイルが選ばれていません",
-                                      13, "bold", SUB)
-        self.file_label.pack(fill="x", pady=(0, 6))
-
-        # 3カラム (スクロールなしで全て収める)
-        cols = ctk.CTkFrame(body, fg_color=BG)
-        cols.pack(fill="both", expand=True)
-        col_a = ctk.CTkFrame(cols, fg_color=BG, width=400)
-        col_a.pack(side="left", fill="y", padx=(0, 5))
-        col_a.pack_propagate(False)
-        col_b = ctk.CTkFrame(cols, fg_color=BG, width=470)
-        col_b.pack(side="left", fill="y", padx=5)
-        col_b.pack_propagate(False)
-        col_c = ctk.CTkFrame(cols, fg_color=BG)
-        col_c.pack(side="left", fill="both", expand=True, padx=(5, 0))
-        self.right_col = col_c
-
-        # --- 左: モード + スタート + 進捗 ---
-        self._label(col_a, "なにをする？", 17, "bold").pack(anchor="w")
-        self.mode_buttons = {}
-        for key, name, desc in MODES:
-            # zunda / train は文言が長く1行では幅 (400px) に
-            # 収まらないため2行にする
-            txt = f"{name}\n{desc}" if key in ("zunda", "train") \
-                else f"{name}　{desc}"
-            b = ctk.CTkButton(
-                col_a, text=txt, height=56, corner_radius=22,
-                fg_color=PANEL, border_color=BORDER, border_width=3,
-                text_color=TEXT, anchor="w",
-                font=ctk.CTkFont(size=15, weight="bold"),
-                command=lambda k=key: self._set_mode(k))
-            b.pack(fill="x", pady=3)
-            self.mode_buttons[key] = b
-            self.fonts.append((b, 15, "bold"))
-
+        # ----- bottom action bar: status / progress / start -----
+        abar = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
+        abar.pack(side="bottom", fill="x")
         self.start_btn = ctk.CTkButton(
-            col_a, text="✦ 変換スタート", height=58, fg_color="#ff5470",
-            hover_color="#ff4d8d", corner_radius=22,
-            text_color="#33081c", font=ctk.CTkFont(size=21, weight="bold"),
-            command=self._start)
-        self.start_btn.pack(fill="x", pady=(10, 8))
-        self.fonts.append((self.start_btn, 21, "bold"))
-
-        prog = ctk.CTkFrame(col_a, fg_color=PANEL2, border_color=BORDER,
-                            border_width=2, corner_radius=24)
-        prog.pack(fill="x")
-        srow = ctk.CTkFrame(prog, fg_color=PANEL2)
-        srow.pack(fill="x", padx=14, pady=(8, 2))
+            abar, text="変換スタート", width=230, height=56,
+            fg_color=ACCENT, hover_color=HOVER_BLUE, corner_radius=16,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=20, weight="bold"), command=self._start)
+        self.start_btn.pack(side="right", padx=(8, 16), pady=12)
+        self.fonts.append((self.start_btn, 20, "bold"))
+        self.cancel_btn = ctk.CTkButton(
+            abar, text="変換をやめる", width=140, height=56, corner_radius=16,
+            fg_color="#4A3333", border_color="#C04545", border_width=2,
+            state="disabled", command=self._cancel_job)
+        self.cancel_btn.pack(side="right", pady=12)
+        self.fonts.append((self.cancel_btn, 14, "bold"))
+        aprog = ctk.CTkFrame(abar, fg_color=PANEL)
+        aprog.pack(side="left", fill="x", expand=True, padx=(16, 4), pady=8)
+        srow = ctk.CTkFrame(aprog, fg_color=PANEL)
+        srow.pack(fill="x")
         self.status_label = self._label(srow, "待機中", 15, "bold")
         self.status_label.pack(side="left")
-        self.time_label = self._label(srow, "", 12, "normal", SUB)
-        self.time_label.pack(side="right")
         self.retry_btn = ctk.CTkButton(
             srow, text="もう一度試す", width=118, height=30, corner_radius=15,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             command=self._retry)
         self.retry_btn.pack(side="right", padx=(6, 0))
         self.retry_btn.pack_forget()
         self.fonts.append((self.retry_btn, 13, "bold"))
+        self.time_label = self._label(srow, "", 12, "normal", SUB)
+        self.time_label.pack(side="right")
+        prow2 = ctk.CTkFrame(aprog, fg_color=PANEL)
+        prow2.pack(fill="x", pady=(4, 0))
         self.progress = ctk.CTkProgressBar(
-            prog, height=16, corner_radius=8, progress_color=ACCENT,
-            fg_color="#2d174e")
+            prow2, height=14, corner_radius=7, progress_color=ACCENT,
+            fg_color=ENTRY_BG)
         self.progress.set(0)
-        self.progress.pack(fill="x", padx=14, pady=(0, 4))
-        btnrow = ctk.CTkFrame(prog, fg_color=PANEL2)
-        btnrow.pack(anchor="w", padx=14, pady=(0, 6))
-        self.open_btn = ctk.CTkButton(btnrow, text="出力フォルダを開く",
-                                      height=38, width=170, corner_radius=18,
-                                      fg_color="#2d174e", border_color="#7e42ad",
-                                      border_width=2, command=self._open_outdir)
-        self.open_btn.pack(side="left", padx=(0, 6))
-        self.fonts.append((self.open_btn, 14, "bold"))
-        self.cancel_btn = ctk.CTkButton(
-            btnrow, text="変換をやめる", height=38, width=140, corner_radius=18,
-            fg_color="#571f26", border_color="#e5484d", border_width=2,
-            state="disabled", command=self._cancel_job)
-        self.cancel_btn.pack(side="left")
-        self.fonts.append((self.cancel_btn, 14, "bold"))
-        self.result_label = self._label(prog, "", 12, "normal", SUB,
-                                        wraplength=360)
-        self.result_label.pack(anchor="w", padx=14, pady=(0, 8))
+        self.progress.pack(side="left", fill="x", expand=True)
+        self.progress_pct = self._label(prow2, "0%", 12, "bold", SUB)
+        self.progress_pct.pack(side="left", padx=(8, 0))
+        self.result_label = self._label(aprog, "", 12, "normal", SUB,
+                                        wraplength=560)
+        self.result_label.pack(anchor="w", pady=(3, 0))
+
+        # ----- body: sidebar + center -----
+        body = ctk.CTkFrame(self, fg_color=BG)
+        body.pack(fill="both", expand=True, padx=10, pady=8)
+
+        side = ctk.CTkFrame(body, fg_color=BG, width=300)
+        side.pack(side="left", fill="y", padx=(0, 6))
+        side.pack_propagate(False)
+        self._label(side, "モードを選ぶ", 16, "bold").pack(
+            anchor="w", pady=(0, 4))
+        self.mode_buttons = {}
+        for idx, (key, name, desc) in enumerate(MODES, start=1):
+            b = ctk.CTkButton(
+                side, text=f"{idx}  {name}\n      {desc}", height=58,
+                corner_radius=14, fg_color=PANEL, border_color=BORDER,
+                border_width=2, text_color=TEXT, anchor="w",
+                font=ctk.CTkFont(size=14, weight="bold"),
+                command=lambda k=key: self._set_mode(k))
+            b.pack(fill="x", pady=3)
+            self.mode_buttons[key] = b
+            self.fonts.append((b, 14, "bold"))
+        rcard = ctk.CTkFrame(side, fg_color=PANEL2, border_color=BORDER,
+                             border_width=2, corner_radius=16)
+        rcard.pack(fill="x", pady=(12, 0))
+        self._label(rcard, "最近できたファイル", 14, "bold").pack(
+            anchor="w", padx=12, pady=(10, 2))
+        self.recent_label = self._label(
+            rcard, "まだありません", 12, "normal", SUB, wraplength=262)
+        self.recent_label.pack(anchor="w", padx=12, pady=(0, 4))
+        self.open_btn = ctk.CTkButton(
+            rcard, text="出力フォルダを開く", height=36, corner_radius=14,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+            command=self._open_outdir)
+        self.open_btn.pack(fill="x", padx=12, pady=(0, 10))
+        self.fonts.append((self.open_btn, 13, "bold"))
+        self.preset_card = ctk.CTkFrame(side, fg_color=PANEL2,
+                                        border_color=BORDER, border_width=2,
+                                        corner_radius=16)
+        self.preset_card.pack(fill="x", pady=(12, 0))
+
+        center = ctk.CTkFrame(body, fg_color=BG)
+        center.pack(side="left", fill="both", expand=True)
+
+        # STEP 1: pick a file
+        self._label(center, "1  ファイルを選ぶ", 16, "bold").pack(
+            anchor="w", pady=(0, 4))
+        drop = ctk.CTkFrame(center, fg_color=PANEL2, border_color=ACCENT,
+                            border_width=2, corner_radius=16)
+        drop.pack(fill="x", pady=(0, 4))
+        self.drop_frame = drop
+        dtext = ctk.CTkFrame(drop, fg_color=PANEL2)
+        dtext.pack(side="left", padx=16, pady=8)
+        self._label(dtext, "音楽・動画ファイルを選んでね", 16, "bold").pack(anchor="w")
+        self._label(dtext, "ここにドラッグ＆ドロップでもOK（MP3 / WAV / MP4 など・複数まとめて変換もできます）",
+                    12, "normal", SUB).pack(anchor="w")
+        pick = ctk.CTkButton(drop, text="ファイルを選ぶ", height=46, width=200,
+                             fg_color=BLUE, text_color="#FFFFFF",
+                             hover_color=HOVER_BLUE, corner_radius=16,
+                             font=ctk.CTkFont(size=16, weight="bold"),
+                             command=self._pick_file)
+        pick.pack(side="right", padx=16, pady=10)
+        self.fonts.append((pick, 16, "bold"))
+        self.file_label = self._label(center, "まだファイルが選ばれていません",
+                                      13, "bold", SUB, anchor="w")
+        self.file_label.pack(fill="x", pady=(0, 6))
+
+        # STEP 2: settings (custom panel + mode panels side by side)
+        self._label(center, "2  変換の設定", 16, "bold").pack(
+            anchor="w", pady=(2, 4))
+        cols = ctk.CTkFrame(center, fg_color=BG)
+        cols.pack(fill="both", expand=True)
+        col_b = ctk.CTkFrame(cols, fg_color=BG, width=450)
+        col_b.pack(side="left", fill="y", padx=(0, 5))
+        col_b.pack_propagate(False)
+        col_c = ctk.CTkFrame(cols, fg_color=BG)
+        col_c.pack(side="left", fill="both", expand=True, padx=(5, 0))
+        self.right_col = col_c
 
         # --- 中: カスタム設定 ---
         panel = ctk.CTkFrame(col_b, fg_color=PANEL2, border_color=BORDER,
                              border_width=2, corner_radius=24)
         panel.pack(fill="x")
         self.custom_panel = panel
-        self._label(panel, "✦ カスタム設定", 17, "bold", ACCENT).pack(anchor="w", padx=14, pady=(10, 2))
+        self._label(panel, "カスタム設定", 17, "bold", ACCENT).pack(anchor="w", padx=14, pady=(10, 2))
 
         def _row():
             f = ctk.CTkFrame(panel, fg_color=PANEL2)
             f.pack(fill="x", padx=14, pady=3)
             return f
+
+        frow = _row()
+        self._label(frow, "保存形式", 15, "bold").pack(anchor="w", pady=(0, 3))
+        fbtns = ctk.CTkFrame(frow, fg_color=PANEL2)
+        fbtns.pack(fill="x")
+        self.fmt_buttons = {}
+        for fv, fl in (("mp3", "MP3"), ("wav", "WAV"), ("flac", "FLAC")):
+            b = ctk.CTkButton(fbtns, text=fl, width=80, height=36, corner_radius=18,
+                              fg_color="#454545", border_color="#5F5F5F", border_width=2,
+                              command=lambda v=fv: self._set_fmt(v))
+            b.pack(side="left", padx=3)
+            self.fmt_buttons[fv] = b
+            self.fonts.append((b, 14, "bold"))
+        self.fmt_note = self._label(frow, "", 12, "normal", SUB)
+        self.fmt_note.pack(anchor="w", pady=(3, 0))
 
         krow = _row()
         self._label(krow, "キーの高さ", 15, "bold").pack(anchor="w", pady=(0, 3))
@@ -530,26 +923,11 @@ class App(_Base):
         for kv in (-2, -1, 0, 1, 2):
             label = "±0" if kv == 0 else f"{kv:+d}"
             b = ctk.CTkButton(kbtns, text=label, width=56, height=36, corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+                              fg_color="#454545", border_color="#5F5F5F", border_width=2,
                               command=lambda v=kv: self._set_key(v))
             b.pack(side="left", padx=3)
             self.key_buttons[kv] = b
             self.fonts.append((b, 14, "bold"))
-
-        frow = _row()
-        self._label(frow, "保存形式", 15, "bold").pack(anchor="w", pady=(0, 3))
-        fbtns = ctk.CTkFrame(frow, fg_color=PANEL2)
-        fbtns.pack(fill="x")
-        self.fmt_buttons = {}
-        for fv, fl in (("mp3", "MP3"), ("wav", "WAV"), ("flac", "FLAC")):
-            b = ctk.CTkButton(fbtns, text=fl, width=80, height=36, corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad", border_width=2,
-                              command=lambda v=fv: self._set_fmt(v))
-            b.pack(side="left", padx=3)
-            self.fmt_buttons[fv] = b
-            self.fonts.append((b, 14, "bold"))
-        self.fmt_note = self._label(frow, "", 12, "normal", SUB)
-        self.fmt_note.pack(anchor="w", pady=(3, 0))
 
         qrow = _row()
         self._label(qrow, "分離の精度", 15, "bold").pack(anchor="w", pady=(0, 3))
@@ -558,7 +936,7 @@ class App(_Base):
         self.sep_buttons = {}
         for qv, ql in SEP_QUALITIES:
             b = ctk.CTkButton(qbtns, text=ql, width=86, height=36, corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=qv: self._set_sep_quality(v))
             b.pack(side="left", padx=3)
@@ -568,36 +946,40 @@ class App(_Base):
             anchor="w", pady=(3, 2))
 
         crow = _row()
-        self._label(crow, "変換が終わったら音で知らせる", 15, "bold").pack(
+        self._label(crow, "終わったら音で知らせる", 15, "bold").pack(
             anchor="w", pady=(0, 3))
         cbtns = ctk.CTkFrame(crow, fg_color=PANEL2)
         cbtns.pack(fill="x")
         self.chime_buttons = {}
         for cv, cl in ((True, "鳴らす"), (False, "鳴らさない")):
             b = ctk.CTkButton(cbtns, text=cl, width=110, height=36, corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=cv: self._set_chime(v))
             b.pack(side="left", padx=3)
             self.chime_buttons[cv] = b
             self.fonts.append((b, 14, "bold"))
 
-        prow = _row()
+        prow = ctk.CTkFrame(self.preset_card, fg_color=PANEL2)
+        prow.pack(fill="x", padx=10, pady=(10, 10))
         pline = ctk.CTkFrame(prow, fg_color=PANEL2)
         pline.pack(fill="x")
-        self._label(pline, "設定プリセット", 15, "bold").pack(side="left")
+        self._label(pline, "設定プリセット", 14, "bold").pack(side="left")
         self.preset_del_btn = ctk.CTkButton(
-            pline, text="削除", width=64, height=32, corner_radius=16,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            pline, text="削除", width=56, height=30, corner_radius=14,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             state="disabled", command=self._delete_preset)
         self.preset_del_btn.pack(side="right")
-        self.fonts.append((self.preset_del_btn, 13, "bold"))
+        self.fonts.append((self.preset_del_btn, 12, "bold"))
         self.preset_save_btn = ctk.CTkButton(
-            pline, text="＋保存", width=80, height=32, corner_radius=16,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            pline, text="＋保存", width=68, height=30, corner_radius=14,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             command=self._save_preset)
         self.preset_save_btn.pack(side="right", padx=(0, 4))
-        self.fonts.append((self.preset_save_btn, 13, "bold"))
+        self.fonts.append((self.preset_save_btn, 12, "bold"))
+        self._label(prow, "今の設定を名前つきで覚えられます（最大4つ）",
+                    11, "normal", SUB, wraplength=262).pack(
+            anchor="w", pady=(3, 0))
         self.preset_chips = ctk.CTkFrame(prow, fg_color=PANEL2)
         self.preset_chips.pack(fill="x", pady=(3, 0))
         self.preset_buttons = {}
@@ -612,7 +994,7 @@ class App(_Base):
         self.vc_buttons = {}
         for vv, vl in (("song", "元の曲"), ("own", "自分の歌声")):
             b = ctk.CTkButton(vcbtns, text=vl, width=170, height=36, corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=vv: self._set_vc_source(v))
             b.pack(side="left", padx=3)
@@ -633,20 +1015,20 @@ class App(_Base):
         lrow.pack(fill="x", padx=14, pady=2)
         self.lyrics_load_btn = ctk.CTkButton(
             lrow, text="聞き取った歌詞を読み込む", width=200, height=34, corner_radius=17,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            fg_color="#454545", border_color="#5F5F5F", border_width=2,
             command=self._load_recognized_lyrics)
         self.lyrics_load_btn.pack(side="left", padx=(0, 4))
         self.fonts.append((self.lyrics_load_btn, 12, "bold"))
         self.lyrics_clear_btn = ctk.CTkButton(
             lrow, text="クリア", width=76, height=34, corner_radius=17,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            fg_color="#454545", border_color="#5F5F5F", border_width=2,
             command=self._clear_lyrics)
         self.lyrics_clear_btn.pack(side="left", padx=4)
         self.fonts.append((self.lyrics_clear_btn, 12, "bold"))
         self.lyrics_box = ctk.CTkTextbox(self.lyrics_panel, height=92,
                                          corner_radius=16,
-                                         fg_color="#120826",
-                                         border_color="#7e42ad",
+                                         fg_color="#242424",
+                                         border_color="#5F5F5F",
                                          border_width=2)
         self.lyrics_box.pack(fill="x", padx=14, pady=(2, 4))
         self.fonts.append((self.lyrics_box, 13, "normal"))
@@ -681,7 +1063,7 @@ class App(_Base):
                        ("rvc", "学習モデル（RVC）")):
             b = ctk.CTkButton(ebtns, text=el, width=168, height=34,
                               corner_radius=17,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=ev: self._set_sing_engine(v))
             b.pack(side="left", padx=3)
@@ -694,10 +1076,10 @@ class App(_Base):
             side="left", padx=(0, 8))
         self.rvc_menu = ctk.CTkOptionMenu(
             self.rvc_row2, values=["（モデルがありません）"], width=232,
-            height=38, corner_radius=18, fg_color="#2d174e",
-            button_color="#5b2a86", button_hover_color="#7e42ad",
-            text_color=TEXT, dropdown_fg_color="#2d174e",
-            dropdown_text_color=TEXT, dropdown_hover_color="#5b2a86",
+            height=38, corner_radius=18, fg_color="#454545",
+            button_color="#565656", button_hover_color="#5F5F5F",
+            text_color=TEXT, dropdown_fg_color="#454545",
+            dropdown_text_color=TEXT, dropdown_hover_color="#565656",
             font=ctk.CTkFont(size=14, weight="bold"),
             dropdown_font=ctk.CTkFont(size=14),
             command=self._on_rvc_menu)
@@ -706,7 +1088,7 @@ class App(_Base):
         self.rvc_note = self._label(
             self.vc_note_panel, "", 11, "normal", SUB, wraplength=400)
         self.rvc_note.pack(anchor="w", padx=14, pady=(0, 4))
-        self.ref_title_label = self._label(self.vc_note_panel, "② 歌わせる声",
+        self.ref_title_label = self._label(self.vc_note_panel, "歌わせる声",
                                            13, "bold")
         self.ref_title_label.pack(anchor="w", padx=14, pady=(2, 2))
         refrow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
@@ -714,10 +1096,10 @@ class App(_Base):
         self.ref_row_frame = refrow
         self.ref_menu = ctk.CTkOptionMenu(
             refrow, values=["ずんだもん"], width=232, height=38,
-            corner_radius=18, fg_color="#2d174e", button_color="#5b2a86",
-            button_hover_color="#7e42ad", text_color=TEXT,
-            dropdown_fg_color="#2d174e", dropdown_text_color=TEXT,
-            dropdown_hover_color="#5b2a86",
+            corner_radius=18, fg_color="#454545", button_color="#565656",
+            button_hover_color="#5F5F5F", text_color=TEXT,
+            dropdown_fg_color="#454545", dropdown_text_color=TEXT,
+            dropdown_hover_color="#565656",
             font=ctk.CTkFont(size=14, weight="bold"),
             dropdown_font=ctk.CTkFont(size=14),
             command=self._on_ref_menu)
@@ -725,7 +1107,7 @@ class App(_Base):
         self.fonts.append((self.ref_menu, 14, "bold"))
         self.ref_play_btn = ctk.CTkButton(
             refrow, text="▶ 声を試聴", width=132, height=38, corner_radius=18,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            fg_color="#454545", border_color="#5F5F5F", border_width=2,
             font=ctk.CTkFont(size=14, weight="bold"),
             command=self._play_vc_ref)
         self.ref_play_btn.pack(side="left", padx=(8, 0))
@@ -735,13 +1117,13 @@ class App(_Base):
         self.ref_add_row = addrow
         self.ref_add_btn = ctk.CTkButton(
             addrow, text="＋ 声を追加する", width=210, height=36, corner_radius=18,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            fg_color="#454545", border_color="#5F5F5F", border_width=2,
             command=self._add_vc_ref)
         self.ref_add_btn.pack(side="left")
         self.fonts.append((self.ref_add_btn, 13, "bold"))
         self.ref_del_btn = ctk.CTkButton(
             addrow, text="選んでいる声を削除", width=170, height=36, corner_radius=18,
-            fg_color="#2d174e", border_color="#7e42ad", border_width=2,
+            fg_color="#454545", border_color="#5F5F5F", border_width=2,
             state="disabled",
             command=self._delete_vc_ref)
         self.ref_del_btn.pack(side="left", padx=(6, 0))
@@ -759,7 +1141,7 @@ class App(_Base):
         self.trim_buttons = {}
         for tv, tl in ((True, "切る"), (False, "切らない")):
             b = ctk.CTkButton(trow, text=tl, width=76, height=34, corner_radius=17,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=tv: self._set_vc_trim(v))
             b.pack(side="left", padx=3)
@@ -773,7 +1155,7 @@ class App(_Base):
         self.steps_buttons = {}
         for sv, sl in ((15, "速い"), (25, "標準"), (35, "きれい")):
             b = ctk.CTkButton(strow, text=sl, width=76, height=34, corner_radius=17,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=sv: self._set_vc_steps(v))
             b.pack(side="left", padx=3)
@@ -793,7 +1175,7 @@ class App(_Base):
         for kv, kl in ((True, "合わせる"), (False, "合わせない")):
             b = ctk.CTkButton(karow, text=kl, width=88, height=34,
                               corner_radius=17,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=kv: self._set_vc_keyauto(v))
             b.pack(side="left", padx=3)
@@ -807,7 +1189,7 @@ class App(_Base):
         for cv2, cl2 in ((True, "する"), (False, "しない")):
             b = ctk.CTkButton(clrow, text=cl2, width=88, height=34,
                               corner_radius=17,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=cv2: self._set_vc_clean(v))
             b.pack(side="left", padx=3)
@@ -827,7 +1209,7 @@ class App(_Base):
                            ("high", "高精度（少し遅い）", 168)):
             b = ctk.CTkButton(wrow, text=wl, width=ww, height=34,
                               corner_radius=17,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=wv: self._set_whisper(v))
             b.pack(side="left", padx=3)
@@ -843,17 +1225,17 @@ class App(_Base):
         self.vc_btn_row = vcbtn_row
         self.vc_preview_btn = ctk.CTkButton(
             vcbtn_row, text="▶ 冒頭30秒だけ試す", width=210,
-            height=42, fg_color=BLUE, text_color="#07303c",
-            hover_color="#6fe5f8", corner_radius=20,
+            height=42, fg_color=BLUE, text_color="#FFFFFF",
+            hover_color="#6395C9", corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._vc_preview)
         self.vc_preview_btn.pack(side="left")
         self.fonts.append((self.vc_preview_btn, 15, "bold"))
         self.compare_btn = ctk.CTkButton(
             vcbtn_row, text="声を聴き比べ", width=170,
-            height=42, fg_color="#2d174e", text_color=TEXT,
-            border_color="#7e42ad", border_width=2,
-            hover_color="#5b2a86", corner_radius=20,
+            height=42, fg_color="#454545", text_color=TEXT,
+            border_color="#5F5F5F", border_width=2,
+            hover_color="#565656", corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._open_compare)
         self.compare_btn.pack(side="left", padx=(8, 0))
@@ -871,10 +1253,10 @@ class App(_Base):
         self.tts_panel.pack(fill="x", padx=14, pady=(2, 8))
         self._label(self.tts_panel, "テキスト読み上げ", 15, "bold").pack(
             anchor="w", pady=(0, 2))
-        self.tts_box = ctk.CTkTextbox(self.tts_panel, height=64,
+        self.tts_box = ctk.CTkTextbox(self.tts_panel, height=56,
                                       corner_radius=16,
-                                      fg_color="#120826",
-                                      border_color="#7e42ad",
+                                      fg_color="#242424",
+                                      border_color="#5F5F5F",
                                       border_width=2)
         self.tts_box.pack(fill="x", pady=(0, 6))
         self.fonts.append((self.tts_box, 13, "normal"))
@@ -884,8 +1266,8 @@ class App(_Base):
         tts_btn_row.pack(anchor="w")
         self.tts_btn = ctk.CTkButton(
             tts_btn_row, text="▶ 読み上げる", width=210,
-            height=42, fg_color=BLUE, text_color="#07303c",
-            hover_color="#6fe5f8", corner_radius=20,
+            height=42, fg_color=BLUE, text_color="#FFFFFF",
+            hover_color="#6395C9", corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._start_tts)
         self.tts_btn.pack(side="left")
@@ -898,7 +1280,8 @@ class App(_Base):
         # --- 右: リアルタイム編集 ---
         prev = ctk.CTkFrame(col_c, fg_color=PANEL2, border_color=BORDER,
                             border_width=2, corner_radius=24)
-        prev.pack(fill="x")
+        # 2026-11-27: 「リアルタイム編集」は GUI から削除。
+        # パネルは生成するが二度と表示しない (エンジン側は到達不能で残置)。
         self.rt_panel = prev
         self._label(prev, "リアルタイム編集", 17, "bold").pack(
             anchor="w", padx=14, pady=(12, 2))
@@ -910,16 +1293,16 @@ class App(_Base):
         prow.pack(fill="x", padx=14, pady=(8, 12))
         self.preview_btn = ctk.CTkButton(
             prow, text="▶ 試聴", width=110, height=44, fg_color=BLUE,
-            text_color="#07303c", hover_color="#6fe5f8", corner_radius=20,
+            text_color="#FFFFFF", hover_color="#6395C9", corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._preview)
         self.preview_btn.pack(side="left", padx=(0, 4))
         self.stop_btn = ctk.CTkButton(
-            prow, text="⏹ 停止", width=88, height=44, corner_radius=20, fg_color="#2d174e",
-            border_color="#7e42ad", border_width=2, command=self._stop_sound)
+            prow, text="⏹ 停止", width=88, height=44, corner_radius=20, fg_color="#454545",
+            border_color="#5F5F5F", border_width=2, command=self._stop_sound)
         self.stop_btn.pack(side="left", padx=(0, 4))
         self.finalize_btn = ctk.CTkButton(
             prow, text="この設定で出力", width=140, height=44, corner_radius=20, fg_color=GREEN,
-            text_color="#08130b",
+            text_color="#10301D",
             font=ctk.CTkFont(size=15, weight="bold"), command=self._start)
         self.finalize_btn.pack(side="left")
         self.fonts += [(self.preview_btn, 15, "bold"), (self.stop_btn, 15, "bold"),
@@ -940,7 +1323,7 @@ class App(_Base):
         self.vocal_slider = ctk.CTkSlider(
             vrow, from_=0, to=100, number_of_steps=100,
             corner_radius=8, progress_color=ACCENT, button_color=ACCENT,
-            button_hover_color="#ff8fb8",
+            button_hover_color="#6395C9",
             command=lambda v: (self.vocal_val.configure(
                 text=f"{int(float(v))}%"), self._schedule_mix()))
         self.vocal_slider.set(100)
@@ -953,7 +1336,7 @@ class App(_Base):
         self.accomp_slider = ctk.CTkSlider(
             arow, from_=0, to=100, number_of_steps=100,
             corner_radius=8, progress_color=ACCENT, button_color=ACCENT,
-            button_hover_color="#ff8fb8",
+            button_hover_color="#6395C9",
             command=lambda v: (self.accomp_val.configure(
                 text=f"{int(float(v))}%"), self._schedule_mix()))
         self.accomp_slider.set(100)
@@ -962,7 +1345,7 @@ class App(_Base):
         mrow.pack(fill="x", padx=14, pady=(8, 12))
         self.mix_play_btn = ctk.CTkButton(
             mrow, text="▶ ミックスを聴く", width=160, height=44, fg_color=BLUE,
-            text_color="#07303c", hover_color="#6fe5f8", corner_radius=20,
+            text_color="#FFFFFF", hover_color="#6395C9", corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._mix_preview)
         self.mix_play_btn.pack(side="left", padx=(0, 6))
         self.mix_save_btn = ctk.CTkButton(
@@ -990,8 +1373,8 @@ class App(_Base):
         self._label(nrow, "モデルの名前（英数字）", 13, "bold").pack(
             anchor="w", pady=(0, 3))
         self.train_name_entry = ctk.CTkEntry(
-            nrow, height=38, corner_radius=16, fg_color="#120826",
-            border_color="#7e42ad", border_width=2,
+            nrow, height=38, corner_radius=16, fg_color="#242424",
+            border_color="#5F5F5F", border_width=2,
             placeholder_text="例: myvoice1")
         self.train_name_entry.pack(fill="x")
         self.fonts.append((self.train_name_entry, 14, "normal"))
@@ -1005,7 +1388,7 @@ class App(_Base):
         for gv, gl in (("female", "女性"), ("male", "男性")):
             b = ctk.CTkButton(gbtns, text=gl, width=110, height=36,
                               corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=gv: self._set_train_gender(v))
             b.pack(side="left", padx=3)
@@ -1021,7 +1404,7 @@ class App(_Base):
         for ev, el in ((100, "速い"), (150, "標準")):
             b = ctk.CTkButton(lbtns, text=el, width=110, height=36,
                               corner_radius=18,
-                              fg_color="#2d174e", border_color="#7e42ad",
+                              fg_color="#454545", border_color="#5F5F5F",
                               border_width=2,
                               command=lambda v=ev: self._set_train_epochs(v))
             b.pack(side="left", padx=3)
@@ -1030,119 +1413,6 @@ class App(_Base):
         self.train_note = self._label(
             self.train_panel, "", 11, "normal", SUB, wraplength=400)
         self.train_note.pack(anchor="w", padx=14, pady=(6, 12))
-
-    # ---------- 背景ビスタ (夕焼け・ヤシ・波) ----------
-    # 最下部の帯だけを 180ms 間隔で描き直す控えめなアニメーション。
-    # 変換ジョブ実行中 (self.proc あり) は位相も止めて完全休止する。
-    def _vista_scene(self, w):
-        import random
-        c = self.vista
-        c.delete("all")
-        self._vista_bands = []
-        bands = [(0, 10), (10, 20), (20, 29), (29, 37), (37, 42), (42, 47)]
-        for i, (y0, y1) in enumerate(bands):
-            self._vista_bands.append(
-                c.create_rectangle(-2, y0, w + 2, y1 + 1, outline="",
-                                   fill=_VISTA_SKIES[0][i]))
-        self._vista_sun_glow = c.create_oval(0, 0, 10, 10, outline="",
-                                             fill="#f2765c")
-        self._vista_sun = c.create_oval(0, 0, 10, 10, outline="",
-                                        fill="#ffd76a")
-        c.create_rectangle(-2, 46, w + 2, 79, outline="", fill="#0b2036")
-        self._vista_waves = []
-        for col in ("#177e99", "#1fa8c9", "#b04a72", "#2fd4f2"):
-            self._vista_waves.append(
-                c.create_line(0, 0, 1, 1, fill=col, width=2, smooth=True))
-        self._vista_stars = []
-        rnd = random.Random(42)
-        for _ in range(7):
-            x = rnd.uniform(30, max(60, w - 30))
-            y = rnd.uniform(3, 18)
-            r = rnd.uniform(0.9, 1.7)
-            self._vista_stars.append(
-                (c.create_oval(x - r, y - r, x + r, y + r, outline="",
-                               fill="#3a2060"), rnd.uniform(0, 6.28)))
-        self._vista_palms = []
-        specs = [(46, 8, 30), (110, 26, 20), (int(w * 0.30), 46, 13),
-                 (w - 128, 22, 22), (w - 56, 6, 32)]
-        for bx, cy, lean in specs:
-            trunk = c.create_line(0, 0, 1, 1, fill="#0a0618", width=5,
-                                  smooth=True, capstyle="round")
-            fronds = []
-            for _ in range(6):
-                fronds.append(c.create_line(0, 0, 1, 1, fill="#0a0618",
-                                            width=3, smooth=True,
-                                            capstyle="round"))
-            self._vista_palms.append((bx, cy, lean, trunk, fronds))
-        self._vista_scene_w = w
-        self._vista_sky_idx = 0
-        self._vista_draw()
-
-    def _vista_draw(self):
-        c = self.vista
-        w = self._vista_scene_w
-        t = self._vista_phase
-        # 太陽: 水平線の際でゆっくり上下
-        sx = w * 0.62
-        sy = 45 + math.sin(t * 0.45) * 1.5
-        c.coords(self._vista_sun_glow, sx - 17, sy - 17, sx + 17, sy + 17)
-        c.coords(self._vista_sun, sx - 10, sy - 10, sx + 10, sy + 10)
-        # 波: 4本の波線が位相をずらしてゆっくり揺れる
-        for i, ln in enumerate(self._vista_waves):
-            base = 53 + i * 7
-            amp = 1.5 + i * 0.35
-            sp = 0.55 + i * 0.13
-            pts = []
-            x = -10
-            while x <= w + 10:
-                pts += [x, base + math.sin(x * 0.021 + t * sp + i * 1.3) * amp]
-                x += 26
-            c.coords(ln, *pts)
-        # 星: ほのかに明滅
-        for oid, off in self._vista_stars:
-            b = 0.5 + 0.5 * math.sin(t * 0.8 + off)
-            c.itemconfigure(oid, fill="#ffd7ec" if b > 0.72 else "#3a2060")
-        # ヤシ: 幹の先と葉が風でゆっくり揺れる
-        dxs = (-1.0, -0.72, -0.38, 0.38, 0.72, 1.0)
-        for bx, cy, lean, trunk, fronds in self._vista_palms:
-            sway = math.sin(t * 0.6 + bx) * 2.2
-            cx = bx + lean + sway
-            midx = bx + lean * 0.4 + sway * 0.4
-            midy = (79 + cy) / 2 + 6
-            c.coords(trunk, bx, 79, midx, midy, cx, cy)
-            for i, fo in enumerate(fronds):
-                dx = dxs[i]
-                ln = 27 - abs(i - 2.5) * 2.0
-                ex = cx + dx * ln + sway * 1.6
-                ey = cy + 7 + abs(dx) * 9 + math.sin(t * 0.6 + i * 1.1) * 1.2
-                mx = cx + dx * ln * 0.55
-                my = cy - 5 - (1 - abs(dx)) * 3
-                c.coords(fo, cx, cy, mx, my, ex, ey)
-
-    def _vista_tick(self):
-        try:
-            if not self.winfo_exists():
-                return
-            if self.proc is None and self.winfo_viewable():
-                w = self.vista.winfo_width()
-                if w > 50 and (self._vista_scene_w == 0
-                               or abs(w - self._vista_scene_w) > 40):
-                    self._vista_scene(w)
-                elif self._vista_scene_w:
-                    self._vista_phase += 0.055
-                    step = int(self._vista_phase // 2.2) % len(_VISTA_SKIES)
-                    if step != self._vista_sky_idx:
-                        self._vista_sky_idx = step
-                        for oid, col in zip(self._vista_bands,
-                                            _VISTA_SKIES[step]):
-                            self.vista.itemconfigure(oid, fill=col)
-                    self._vista_draw()
-        except Exception:
-            pass
-        try:
-            self.after(180, self._vista_tick)
-        except Exception:
-            pass
 
     # ---------- 状態の反映 ----------
     def _apply_text_size(self):
@@ -1156,9 +1426,9 @@ class App(_Base):
 
     def _chip(self, btn, selected):
         if selected:
-            btn.configure(fg_color=ACCENT, text_color="#14161a", border_color=ACCENT)
+            btn.configure(fg_color=ACCENT, text_color="#FFFFFF", border_color=ACCENT)
         else:
-            btn.configure(fg_color="#2d174e", text_color=TEXT, border_color="#7e42ad")
+            btn.configure(fg_color="#454545", text_color=TEXT, border_color="#5F5F5F")
 
     def _set_mode(self, key):
         if key not in [m[0] for m in MODES]:
@@ -1171,7 +1441,7 @@ class App(_Base):
     def _apply_mode(self):
         for key, b in self.mode_buttons.items():
             if key == self.mode:
-                b.configure(border_color=ACCENT, fg_color="#3d1638")
+                b.configure(border_color=ACCENT, fg_color="#2F4A66")
             else:
                 b.configure(border_color=BORDER, fg_color=PANEL)
         self._set_key(self.key_shift)
@@ -1187,16 +1457,13 @@ class App(_Base):
         # ずんだもん化は声質変換が既定: 歌詞パネルは出さず説明パネルを出す
         self.lyrics_panel.pack_forget()
         if self.mode == "zunda":
-            self.vc_row.pack(fill="x", pady=3)
+            self.vc_row.pack_forget()  # 変換対象の選択は削除済み
             self.vc_note_panel.pack(fill="x", pady=(0, 12))
         else:
             self.vc_row.pack_forget()
             self.vc_note_panel.pack_forget()
         self._set_vc_source(self.vc_source)
-        if self.mode == "separate":
-            self.rt_panel.pack(fill="x", pady=(0, 0))
-        else:
-            self.rt_panel.pack_forget()
+        self.rt_panel.pack_forget()  # リアルタイム編集は削除済み
         if self.mode == "train":
             self.train_panel.pack(fill="x", pady=(0, 12))
             self.fmt_note.configure(text="学習では保存形式は使いません")
@@ -1204,8 +1471,8 @@ class App(_Base):
             self.train_panel.pack_forget()
         try:
             self.start_btn.configure(
-                text="✦ 学習スタート" if self.mode == "train"
-                else "✦ 変換スタート")
+                text="学習スタート" if self.mode == "train"
+                else "変換スタート")
         except Exception:
             pass
         self._refresh_train_note()
@@ -1219,6 +1486,10 @@ class App(_Base):
             self._chip(b, qv == self.sep_shifts)
 
     def _set_vc_source(self, v):
+        # 2026-11-27: 「① どっちを変換する？」は削除。
+        # 変換対象は標準の「元の曲」(song) に固定する (設定/プリセット
+        # 経由でも変わらない)。
+        v = "song"
         self.vc_source = v
         self.settings["vc_source"] = v
         save_settings(self.settings)
@@ -1453,8 +1724,12 @@ class App(_Base):
                 note.configure(
                     text="学習モデルがまだ入っていません。rvc_models フォルダに学習モデルを置くと使えます")
             elif not os.path.exists(RVC_VENV_PY):
-                note.configure(
-                    text="RVC の実行環境が見つかりません（この PC では使えません）")
+                if setup_available():
+                    note.configure(
+                        text="RVC の実行環境がまだ入っていません。左側の「⚙ 追加セットアップ」から入れられます")
+                else:
+                    note.configure(
+                        text="RVC の実行環境が見つかりません（この PC では使えません）")
             else:
                 note.configure(
                     text="学習した声で変換します。「速さ・きれいさ」などの設定は使いません")
@@ -1510,8 +1785,14 @@ class App(_Base):
             return False
         if self._rvc_ready():
             return False
+        if setup_available() and not os.path.exists(RVC_VENV_PY):
+            messagebox.showinfo(
+                "VOXFORGE",
+                "RVC の実行環境がまだ入っていません。\n"
+                "左側の「⚙ 追加セットアップ」から RVC を入れると使えます")
+            return True
         messagebox.showinfo(
-            "おとへん工房",
+            "VOXFORGE",
             "学習モデルがまだ使える状態ではありません。\n"
             "rvc_models フォルダに学習モデルを置くと使えます")
         return True
@@ -1626,7 +1907,7 @@ class App(_Base):
         if len(self.presets) >= 4 and \
                 name not in [p["name"] for p in self.presets]:
             messagebox.showinfo(
-                "おとへん工房",
+                "VOXFORGE",
                 "プリセットは4つまでです。いらないものを削除してから保存してね")
             return
         data = self._preset_snapshot()
@@ -1638,7 +1919,7 @@ class App(_Base):
             self.presets.append({"name": name, "data": data})
         self.preset_sel = name
         self._store_presets()
-        messagebox.showinfo("おとへん工房", f"「{name}」を保存しました")
+        messagebox.showinfo("VOXFORGE", f"「{name}」を保存しました")
 
     def _apply_preset(self, name):
         p = next((x for x in self.presets if x["name"] == name), None)
@@ -1684,12 +1965,12 @@ class App(_Base):
         if not name:
             return
         if not messagebox.askyesno(
-                "おとへん工房", f"プリセット「{name}」を削除しますか？"):
+                "VOXFORGE", f"プリセット「{name}」を削除しますか？"):
             return
         self.presets = [p for p in self.presets if p["name"] != name]
         self.preset_sel = ""
         self._store_presets()
-        messagebox.showinfo("おとへん工房", f"「{name}」を削除しました")
+        messagebox.showinfo("VOXFORGE", f"「{name}」を削除しました")
 
     def _play_chime(self):
         """変換完了の通知音 (小さなシステム音を1回だけ)。"""
@@ -1733,7 +2014,7 @@ class App(_Base):
         try:
             shutil.copyfile(path, dst)
         except Exception:
-            messagebox.showerror("おとへん工房",
+            messagebox.showerror("VOXFORGE",
                                  "声ファイルのコピーに失敗しました")
             return
         self.vc_refs.append({"name": name, "path": dst})
@@ -1741,7 +2022,7 @@ class App(_Base):
         save_settings(self.settings)
         self._rebuild_ref_menu()
         self._set_vc_ref(dst)
-        messagebox.showinfo("おとへん工房", f"「{name}」を追加しました")
+        messagebox.showinfo("VOXFORGE", f"「{name}」を追加しました")
 
     def _delete_vc_ref(self):
         """選択中の登録ボイスを削除する。内蔵ずんだもん (path="") は消せない。
@@ -1752,20 +2033,20 @@ class App(_Base):
         refdir = os.path.join(BASE, "vc_refs")
         if os.path.dirname(os.path.abspath(path)) != \
                 os.path.abspath(refdir):
-            messagebox.showerror("おとへん工房",
+            messagebox.showerror("VOXFORGE",
                                  "登録フォルダの外のファイルは消せません")
             return
         name = next((r["name"] for r in self.vc_refs
                      if r["path"] == path), "この声")
         if not messagebox.askyesno(
-                "おとへん工房",
+                "VOXFORGE",
                 f"「{name}」を削除しますか？\n"
                 "（内蔵の声は消えません）"):
             return
         try:
             os.remove(path)
         except Exception:
-            messagebox.showerror("おとへん工房",
+            messagebox.showerror("VOXFORGE",
                                  "声ファイルを消せませんでした")
             return
         self.vc_refs = [r for r in self.vc_refs if r["path"] != path]
@@ -1773,7 +2054,7 @@ class App(_Base):
         save_settings(self.settings)
         self._rebuild_ref_menu()
         self._set_vc_ref("")
-        messagebox.showinfo("おとへん工房", f"「{name}」を削除しました")
+        messagebox.showinfo("VOXFORGE", f"「{name}」を削除しました")
 
     def _show_recent_outputs(self):
         try:
@@ -1791,7 +2072,14 @@ class App(_Base):
                     ts = datetime.datetime.fromtimestamp(mt).strftime(
                         "%m/%d %H:%M")
                     lines.append(f"・{f}（{ts}）")
-                self.result_label.configure(text="\n".join(lines))
+                try:
+                    recent = "\n".join(
+                        f"\u30fb{f} ({ts})" for mt, f, ts in
+                        [(m, n, datetime.datetime.fromtimestamp(m).strftime(
+                            "%m/%d %H:%M")) for m, n in files[:3]])
+                    self.recent_label.configure(text=recent)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -2007,7 +2295,7 @@ class App(_Base):
             return
         path = self._newest_output()
         if not path:
-            messagebox.showinfo("おとへん工房",
+            messagebox.showinfo("VOXFORGE",
                                 "まだ出力ファイルがありません")
             return
         self._play(path, loop=False)
@@ -2030,12 +2318,366 @@ class App(_Base):
         self._stop_sound()
         self.destroy()
 
+    # ---------- 追加セットアップ ----------
+    def _open_setup(self):
+        """追加セットアップのダイアログを開く。
+        setup 一式のある環境 (配布版) では未導入グループを入れられる。
+        無い環境では「不要です」の案内だけを出して壊れないようにする。"""
+        dlg = getattr(self, "_setup_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.lift()
+                    dlg.focus_force()
+                    return
+            except Exception:
+                pass
+            self._setup_dlg = None
+        if self.proc and not self.setup_running:
+            messagebox.showinfo("VOXFORGE",
+                                "変換中は追加セットアップを開けません")
+            return
+        dlg = ctk.CTkToplevel(self)
+        self._setup_dlg = dlg
+        self._setup_ui = {}
+        dlg.title("追加セットアップ")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._label(dlg, "⚙ 追加セットアップ", 17, "bold").pack(
+            anchor="w", padx=18, pady=(14, 2))
+        if not setup_available():
+            self._label(
+                dlg,
+                "この環境では追加セットアップは不要です。\n"
+                "すべての機能がそのまま利用できます。",
+                13, "normal", SUB, wraplength=440).pack(
+                anchor="w", padx=18, pady=(2, 10))
+            height = 185
+        else:
+            self._label(
+                dlg,
+                "あとから入れられる機能です。入れたいものを選んでね"
+                "（ダウンロードするのでネット接続が必要です）",
+                12, "normal", SUB, wraplength=440).pack(
+                anchor="w", padx=18, pady=(2, 8))
+            for group in SETUP_GROUPS:
+                card = ctk.CTkFrame(dlg, fg_color=PANEL2,
+                                    border_color=BORDER, border_width=2,
+                                    corner_radius=24)
+                card.pack(fill="x", padx=18, pady=5)
+                trow = ctk.CTkFrame(card, fg_color=PANEL2)
+                trow.pack(fill="x", padx=14, pady=(10, 0))
+                self._label(trow, group["title"], 15, "bold").pack(
+                    side="left")
+                status = self._label(trow, "", 13, "bold", SUB)
+                status.pack(side="right")
+                self._label(card, group["desc"], 12, "normal", SUB,
+                            wraplength=430).pack(anchor="w", padx=14,
+                                                 pady=(2, 0))
+                fail = self._label(card, "", 11, "normal", "#ffb86b",
+                                   wraplength=430)
+                fail.pack(anchor="w", padx=14, pady=(2, 0))
+                brow = ctk.CTkFrame(card, fg_color=PANEL2)
+                brow.pack(fill="x", padx=14, pady=(4, 10))
+                self._label(brow, f"必要容量: {group['size']}",
+                            12, "normal", SUB).pack(side="left")
+                btn = ctk.CTkButton(
+                    brow, text="インストール", width=250, height=36,
+                    corner_radius=18, fg_color=BLUE, text_color="#FFFFFF",
+                    hover_color="#6395C9",
+                    font=ctk.CTkFont(size=14, weight="bold"),
+                    command=lambda g=group: self._start_setup_group(g))
+                btn.pack(side="right")
+                self.fonts.append((btn, 14, "bold"))
+                self._setup_ui[group["key"]] = {"status": status,
+                                                "btn": btn,
+                                                "fail": fail}
+            height = 700
+        self._setup_status_label = self._label(
+            dlg, "", 12, "normal", SUB, wraplength=440)
+        self._setup_status_label.pack(anchor="w", padx=18, pady=(8, 0))
+        self._setup_bar = ctk.CTkProgressBar(
+            dlg, height=14, corner_radius=7, progress_color=ACCENT,
+            fg_color="#454545")
+        self._setup_bar.set(0)
+        if setup_available():
+            self._setup_bar.pack(fill="x", padx=18, pady=(4, 0))
+        else:
+            self._setup_status_label.pack_forget()
+        btnrow = ctk.CTkFrame(dlg, fg_color=BG)
+        btnrow.pack(fill="x", padx=18, pady=(12, 16))
+        closeb = ctk.CTkButton(
+            btnrow, text="閉じる", width=130, height=40, corner_radius=20,
+            fg_color="#454545", border_color="#5F5F5F", border_width=2,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=dlg.destroy)
+        closeb.pack(side="right")
+        self.fonts.append((closeb, 14, "bold"))
+        dlg.geometry(f"500x{height}")
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        self._refresh_setup_cards()
+        if self.setup_running:
+            self._poll_setup_progress()
+
+    def _refresh_setup_cards(self):
+        """カードの状態表示とボタンを、検出結果に合わせて更新する。
+        状態は3つ: 導入済み / 未導入 / 一部完了・失敗あり (グループ内の
+        一部の工程だけ終わっている)。一部完了のときは、終わっていない
+        工程だけをやり直すボタンにする (setup_engines.ps1 が冪等で、
+        完了済み工程は検出でスキップされる)。"""
+        failed_steps = _setup_last_failed_steps()
+        for group in SETUP_GROUPS:
+            ui = self._setup_ui.get(group["key"])
+            if not ui:
+                continue
+            try:
+                flags = [_setup_step_done(s) for s in group["steps"]]
+                group_failed = [s for s in group["steps"]
+                                if s in failed_steps]
+                if all(flags):
+                    ui["status"].configure(text="導入済み",
+                                           text_color=GREEN)
+                    ui["btn"].configure(text="導入済み", state="disabled",
+                                        fg_color="#454545",
+                                        text_color=SUB)
+                    ui["fail"].configure(text="")
+                elif any(flags):
+                    ui["status"].configure(text="一部完了・失敗あり",
+                                           text_color="#ffb86b")
+                    if self.setup_running:
+                        ui["btn"].configure(state="disabled")
+                    else:
+                        ui["btn"].configure(
+                            text="失敗した工程だけやり直す",
+                            state="normal",
+                            fg_color=BLUE, text_color="#FFFFFF")
+                    ui["fail"].configure(
+                        text=("前回失敗した工程: " + "、".join(
+                            SETUP_STEP_LABELS.get(s, s)
+                            for s in group_failed))
+                        if group_failed else "")
+                else:
+                    ui["status"].configure(text="未導入",
+                                           text_color="#ff6b6b")
+                    if self.setup_running:
+                        ui["btn"].configure(state="disabled")
+                    else:
+                        ui["btn"].configure(
+                            text="インストール", state="normal",
+                            fg_color=BLUE, text_color="#FFFFFF")
+                    ui["fail"].configure(
+                        text=("前回失敗した工程: " + "、".join(
+                            SETUP_STEP_LABELS.get(s, s)
+                            for s in group_failed))
+                        if group_failed else "")
+            except Exception:
+                pass
+
+    def _start_setup_group(self, group):
+        if self.proc:
+            messagebox.showinfo(
+                "VOXFORGE",
+                "変換中は追加セットアップを実行できません")
+            return
+        if self.setup_running:
+            return
+        steps = [s for s in group["steps"] if not _setup_step_done(s)]
+        # RVC の環境構築には Python が要るので、未完了なら先に入れる
+        if group["key"] == "rvc" and not _setup_step_done("python") \
+                and "python" not in steps:
+            steps = ["python"] + steps
+        # キャラクター歌唱 (Seed-VC) は Python に加えて、vc_bin が
+        # 分離エンジン側 venv の ffmpeg を流用するので venv も要る
+        if group["key"] == "seedvc":
+            for pre in ("venv", "python"):
+                if not _setup_step_done(pre) and pre not in steps:
+                    steps = [pre] + steps
+        if not steps:
+            self._refresh_setup_cards()
+            return
+        partial = any(_setup_step_done(s) for s in group["steps"])
+        if partial:
+            confirm = (f"「{group['title']}」の、終わっていない工程だけを"
+                       "やり直します。\n"
+                       f"必要容量: {group['size']}（残りの分だけ）\n"
+                       "ダウンロードしながら構築するので、時間と通信量が"
+                       "かかります。はじめますか？")
+        else:
+            confirm = (f"「{group['title']}」を入れます。\n"
+                       f"必要容量: {group['size']}\n"
+                       "ダウンロードしながら構築するので、時間と通信量が"
+                       "かかります。はじめますか？")
+        if not messagebox.askyesno("VOXFORGE", confirm,
+                                   parent=self._setup_dlg):
+            return
+        self.setup_running = True
+        self._setup_run = {"group": group, "steps": steps, "idx": 0,
+                           "step": steps[0],
+                           "step_started": time.time(),
+                           "failed": None, "finished": False,
+                           "reported": False}
+        self._refresh_setup_cards()
+        try:
+            self._setup_bar.set(0)
+            self._setup_status_label.configure(
+                text="セットアップをはじめます…")
+        except Exception:
+            pass
+        threading.Thread(target=self._run_setup_steps,
+                         daemon=True).start()
+        self._poll_setup_progress()
+
+    def _run_setup_steps(self):
+        """setup_engines.ps1 を工程ごとに隠し実行する (ワーカースレッド)。
+        インストーラーと同じ -Step 単独実行モードを使い、成否は
+        終了コード (0=成功) で判定する。"""
+        run = self._setup_run
+        ps = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        failed = None
+        for i, step in enumerate(run["steps"]):
+            run["idx"] = i
+            run["step"] = step
+            run["step_started"] = time.time()
+            try:
+                if os.path.exists(SETUP_PROGRESS_PATH):
+                    os.remove(SETUP_PROGRESS_PATH)
+            except Exception:
+                pass
+            cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
+                   "-WindowStyle", "Hidden", "-File", SETUP_SCRIPT,
+                   "-Root", SETUP_ROOT, "-Components", "engine,seedvc,rvc",
+                   "-Step", step, "-NoPause"]
+            try:
+                rc = subprocess.run(
+                    cmd, creationflags=subprocess.CREATE_NO_WINDOW
+                ).returncode
+            except Exception:
+                rc = 1
+            if rc != 0:
+                failed = step
+                break
+        run["failed"] = failed
+        run["finished"] = True
+        self.setup_running = False
+
+    def _poll_setup_progress(self):
+        """progress.txt と経過時間からダイアログの進捗表示を更新する。
+        ダウンロード中は GB と %、pip 工程は経過秒数を出す
+        (インストーラーの表示と同じ考え方)。"""
+        dlg = self._setup_dlg
+        if dlg is None:
+            return
+        try:
+            if not dlg.winfo_exists():
+                return
+        except Exception:
+            return
+        run = self._setup_run
+        if run is None:
+            return
+        if run["finished"]:
+            if not run["reported"]:
+                run["reported"] = True
+                self._finish_setup_ui(run)
+            return
+        try:
+            total = max(1, len(run["steps"]))
+            idx = run["idx"]
+            label = SETUP_STEP_LABELS.get(run["step"], run["step"])
+            text = None
+            frac = 0.0
+            try:
+                with open(SETUP_PROGRESS_PATH, encoding="utf-8",
+                          errors="ignore") as f:
+                    lines = f.read().splitlines()
+                if len(lines) >= 4 and lines[0].strip() == "dl":
+                    cur_kb = int(lines[1])
+                    tot_kb = int(lines[2])
+                    fname = lines[3].strip()
+                    if tot_kb > 0:
+                        frac = min(1.0, cur_kb / tot_kb)
+                        text = (f"{label}（{idx + 1} / {total}）\n"
+                                f"{fname}: {_fmt_kb(cur_kb)} / "
+                                f"{_fmt_kb(tot_kb)}"
+                                f"（{int(frac * 100)}%）")
+                    else:
+                        text = (f"{label}（{idx + 1} / {total}）\n"
+                                f"{fname}: {_fmt_kb(cur_kb)} "
+                                "ダウンロード済み")
+            except Exception:
+                text = None
+            if text is None:
+                elapsed = int(time.time() - run["step_started"])
+                text = (f"{label}（{idx + 1} / {total}）を実行中…"
+                        f"（{elapsed} 秒経過）")
+            self._setup_status_label.configure(text=text)
+            self._setup_bar.set((idx + frac) / total)
+        except Exception:
+            pass
+        dlg.after(700, self._poll_setup_progress)
+
+    def _refresh_env_status(self):
+        """ヘッダーの状態ドットを最新の検出結果に合わせる。"""
+        colors = {"done": GREEN, "partial": STATUS_ORANGE,
+                  "none": STATUS_RED}
+        for key, lbl in getattr(self, "env_status_labels",
+                                {}).items():
+            group = next((g for g in SETUP_GROUPS
+                          if g["key"] == key), None)
+            if group is None:
+                continue
+            try:
+                st = _setup_group_state(group)
+            except Exception:
+                st = "none"
+            try:
+                lbl.configure(text_color=colors[st])
+            except Exception:
+                pass
+
+    def _finish_setup_ui(self, run):
+        """セットアップ終了後のダイアログ表示と、歌わせる側の再検出。"""
+        group = run["group"]
+        failed = run["failed"]
+        self._refresh_setup_cards()
+        self._refresh_env_status()
+        # RVC が入ったら学習モデルの一覧と案内文も最新にする
+        self.rvc_models = scan_rvc_models()
+        if not self.rvc_model and self.rvc_models:
+            self.rvc_model = self.rvc_models[0]["name"]
+        self._rebuild_rvc_menu()
+        self._refresh_train_note()
+        try:
+            if failed is None:
+                self._setup_bar.set(1)
+                self._setup_status_label.configure(
+                    text=f"「{group['title']}」のセットアップが"
+                         "完了しました！")
+            else:
+                label = SETUP_STEP_LABELS.get(failed, failed)
+                self._setup_status_label.configure(
+                    text=f"「{label}」で失敗しました。\n"
+                         f"ログ: {SETUP_LOG_PATH}\n"
+                         "ボタンから、失敗した工程だけをやり直せます")
+        except Exception:
+            pass
+
     # ---------- ジョブ実行 ----------
     def _launch(self, cmd, kind):
         if self.proc:
             return False
+        if getattr(self, "setup_running", False):
+            messagebox.showinfo(
+                "VOXFORGE",
+                "追加セットアップ中は変換できません。終わるまで待ってね")
+            return False
         if not os.path.exists(VENV_PY):
-            messagebox.showerror("おとへん工房",
+            messagebox.showerror("VOXFORGE",
                                  "変換エンジンが見つかりません（venv）")
             return False
         self.job_kind = kind
@@ -2100,7 +2742,7 @@ class App(_Base):
         if self.proc:
             return
         if not self.input_path:
-            messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
+            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
             return
         if self.mode == "train":
             # 学習は素材1つだけ使う (まとめて変換はしない)
@@ -2121,17 +2763,17 @@ class App(_Base):
         同名モデルがあるときは上書き確認を出す (勝手に消さない)。"""
         if not self._train_env_available():
             messagebox.showinfo(
-                "おとへん工房",
+                "VOXFORGE",
                 "学習の実行環境が見つかりません（この PC では学習できません）")
             return
         name = self.train_name_entry.get().strip()
         if not name:
-            messagebox.showinfo("おとへん工房",
+            messagebox.showinfo("VOXFORGE",
                                 "モデルの名前を入れてね（英数字）")
             return
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$", name):
             messagebox.showinfo(
-                "おとへん工房",
+                "VOXFORGE",
                 "モデルの名前は英数字と _ - だけで、40文字までにしてね")
             return
         self.train_name = name
@@ -2141,7 +2783,7 @@ class App(_Base):
         if name in [m["name"] for m in scan_rvc_models()] \
                 or os.path.isdir(applio_logs):
             if not messagebox.askyesno(
-                    "おとへん工房",
+                    "VOXFORGE",
                     f"「{name}」という名前のモデルがもうあります。\n"
                     "消して新しく学習し直しますか？"):
                 return
@@ -2204,7 +2846,7 @@ class App(_Base):
         if self.proc:
             return
         if not self.input_path:
-            messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
+            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
             return
         if self.sing_engine == "rvc" and self._rvc_blocked():
             return
@@ -2243,17 +2885,17 @@ class App(_Base):
             return
         if not voicevox_available():
             messagebox.showinfo(
-                "おとへん工房",
+                "VOXFORGE",
                 "読み上げ用の音声エンジン（VOICEVOX）が見つかりません")
             return
         text = self.tts_box.get("1.0", "end").strip()
         if not text:
-            messagebox.showinfo("おとへん工房",
+            messagebox.showinfo("VOXFORGE",
                                 "読み上げる文章を書いてね")
             return
         if len(text) > 2000:
             messagebox.showinfo(
-                "おとへん工房",
+                "VOXFORGE",
                 "文章が長すぎます。2000文字までに分けて読み上げてね")
             return
         self.settings["tts_text"] = text
@@ -2289,15 +2931,15 @@ class App(_Base):
 
     def _open_compare(self):
         if self.proc:
-            messagebox.showinfo("おとへん工房",
+            messagebox.showinfo("VOXFORGE",
                                 "変換中は聴き比べできません")
             return
         if not self.input_path:
-            messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
+            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
             return
         choices = self._voice_choices()
         if len(choices) < 2:
-            messagebox.showinfo("おとへん工房",
+            messagebox.showinfo("VOXFORGE",
                                 "聴き比べには声が2つ以上必要です")
             return
         dlg = ctk.CTkToplevel(self)
@@ -2325,22 +2967,22 @@ class App(_Base):
             cb = ctk.CTkCheckBox(
                 dlg, text=c["label"], variable=v,
                 font=ctk.CTkFont(size=14),
-                fg_color=ACCENT, hover_color="#ff8fb8",
+                fg_color=ACCENT, hover_color="#6395C9",
                 text_color=TEXT, corner_radius=8)
             cb.pack(anchor="w", padx=22, pady=3)
         btnrow = ctk.CTkFrame(dlg, fg_color=BG)
         btnrow.pack(fill="x", padx=18, pady=(12, 16))
         startb = ctk.CTkButton(
             btnrow, text="聴き比べスタート", width=190, height=42,
-            fg_color=BLUE, text_color="#07303c", hover_color="#6fe5f8",
+            fg_color=BLUE, text_color="#FFFFFF", hover_color="#6395C9",
             corner_radius=20, font=ctk.CTkFont(size=15, weight="bold"),
             command=lambda: self._start_compare(dlg, choices, vars_))
         startb.pack(side="left")
         self.fonts.append((startb, 15, "bold"))
         cancelb = ctk.CTkButton(
             btnrow, text="やめる", width=110, height=42,
-            corner_radius=20, fg_color="#2d174e",
-            border_color="#7e42ad", border_width=2,
+            corner_radius=20, fg_color="#454545",
+            border_color="#5F5F5F", border_width=2,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=dlg.destroy)
         cancelb.pack(side="left", padx=(8, 0))
@@ -2354,7 +2996,7 @@ class App(_Base):
     def _start_compare(self, dlg, choices, vars_):
         picked = [c for c in choices if vars_[c["label"]].get()]
         if len(picked) < 2:
-            messagebox.showinfo("おとへん工房", "声を2つ以上選んでね",
+            messagebox.showinfo("VOXFORGE", "声を2つ以上選んでね",
                                 parent=dlg)
             return
         try:
@@ -2379,7 +3021,7 @@ class App(_Base):
             with open(cpath, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False)
         except Exception:
-            messagebox.showerror("おとへん工房",
+            messagebox.showerror("VOXFORGE",
                                  "聴き比べの準備に失敗しました")
             return
         cmd = [VENV_PY, ENGINE, "--input", self.input_path,
@@ -2416,8 +3058,8 @@ class App(_Base):
             self.compare_rows.append(row)
             b = ctk.CTkButton(
                 row, text="▶", width=52, height=32, corner_radius=16,
-                fg_color=BLUE, text_color="#07303c",
-                hover_color="#6fe5f8",
+                fg_color=BLUE, text_color="#FFFFFF",
+                hover_color="#6395C9",
                 font=ctk.CTkFont(size=13, weight="bold"),
                 command=lambda pp=p: self._play(pp, loop=False))
             b.pack(side="left")
@@ -2429,7 +3071,7 @@ class App(_Base):
 
     def _load_recognized_lyrics(self):
         if not self.input_path:
-            messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
+            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
             return
         stem = os.path.splitext(os.path.basename(self.input_path))[0]
         stem = stem.strip().rstrip(". ")
@@ -2438,13 +3080,13 @@ class App(_Base):
         path = os.path.join(OUTDIR, f"{stem}_ずんだもん歌詞.txt")
         if not os.path.exists(path):
             messagebox.showinfo(
-                "おとへん工房",
+                "VOXFORGE",
                 "この曲の聞き取り歌詞はまだないよ。歌詞なしで1回変換すると作られます")
             return
         try:
             text = open(path, encoding="utf-8").read()
         except Exception:
-            messagebox.showinfo("おとへん工房", "歌詞ファイルを読み込めませんでした")
+            messagebox.showinfo("VOXFORGE", "歌詞ファイルを読み込めませんでした")
             return
         self.lyrics_box.delete("1.0", "end")
         self.lyrics_box.insert("1.0", text)
@@ -2461,13 +3103,13 @@ class App(_Base):
             self._sep_preview()
             return
         messagebox.showinfo(
-            "おとへん工房",
+            "VOXFORGE",
             "試聴は「声と音楽を分ける」のときに使えます")
 
     def _sep_preview(self):
         """分離モードの試聴: 冒頭30秒を仮分離してミキサーで試せるようにする。"""
         if not self.input_path:
-            messagebox.showinfo("おとへん工房", "先にファイルを選んでね")
+            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
             return
         stem = os.path.splitext(os.path.basename(self.input_path))[0]
         # engine 側の safe_stem と揃える
@@ -2491,10 +3133,8 @@ class App(_Base):
             self.progress.set(0)
 
     def _show_mixer(self):
-        try:
-            self.mixer.pack(fill="x", pady=(12, 0))
-        except Exception:
-            pass
+        # リアルタイム編集 (ミキサー) は GUI から削除済み: 表示しない。
+        pass
 
     def _schedule_mix(self):
         if getattr(self, "_mix_job", None):
@@ -2596,7 +3236,7 @@ class App(_Base):
                             pass
                         try:
                             messagebox.showinfo(
-                                "おとへん工房",
+                                "VOXFORGE",
                                 f"新しいバージョン v{ver} があります。\n"
                                 "GitHub のリリースページから入手できます。")
                         except Exception:
@@ -2605,8 +3245,8 @@ class App(_Base):
                 if line == "__EXIT__":
                     self.start_btn.configure(
                         state="normal",
-                        text="✦ 学習スタート" if self.mode == "train"
-                        else "✦ 変換スタート")
+                        text="学習スタート" if self.mode == "train"
+                        else "変換スタート")
                     try:
                         self.cancel_btn.configure(state="disabled")
                     except Exception:
@@ -2721,11 +3361,21 @@ class App(_Base):
                                 and self.job_kind == "main" \
                                 and self.batch_index:
                             # 一括変換では全体の進み具合を表示する
-                            self.progress.set(
-                                (self.batch_index - 1 + frac)
-                                / self.batch_total)
+                            _all = ((self.batch_index - 1 + frac)
+                                    / self.batch_total)
+                            self.progress.set(_all)
+                            try:
+                                self.progress_pct.configure(
+                                    text=f"{int(_all * 100)}%")
+                            except Exception:
+                                pass
                         else:
                             self.progress.set(frac)
+                            try:
+                                self.progress_pct.configure(
+                                    text=f"{int(frac * 100)}%")
+                            except Exception:
+                                pass
                     except ValueError:
                         pass
                 elif line.startswith("DONE "):
@@ -2767,7 +3417,7 @@ class App(_Base):
                                                 padx=(6, 0))
                         except Exception:
                             pass
-                    messagebox.showerror("おとへん工房", line[6:])
+                    messagebox.showerror("VOXFORGE", line[6:])
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
@@ -2782,9 +3432,7 @@ class App(_Base):
         if vocal and accomp:
             self.mix_vocal = vocal
             self.mix_accomp = accomp
-            self.mixer.pack(fill="x", pady=(12, 0))
-            self.status_label.configure(
-                text="分離できました。下のスライダーでバランス調整できます")
+            self.status_label.configure(text="分離できました")
 
     def _open_outdir(self):
         os.makedirs(OUTDIR, exist_ok=True)
@@ -2792,4 +3440,25 @@ class App(_Base):
 
 
 if __name__ == "__main__":
+    # Single instance: a named mutex is held for the process lifetime.
+    # The OS releases it automatically even after a crash, so a stale
+    # lock can never block startup. A second launch just brings the
+    # existing window to the front and exits.
+    _single_mutex = None
+    try:
+        import ctypes
+        _single_mutex = ctypes.windll.kernel32.CreateMutexW(
+            None, False, "VOXFORGE_SingleInstance_v1")
+        if ctypes.windll.kernel32.GetLastError() == 183:
+            try:
+                _hwnd = ctypes.windll.user32.FindWindowW(
+                    None, f"VOXFORGE v{APP_VERSION}")
+                if _hwnd:
+                    ctypes.windll.user32.ShowWindow(_hwnd, 9)
+                    ctypes.windll.user32.SetForegroundWindow(_hwnd)
+            except Exception:
+                pass
+            sys.exit(0)
+    except Exception:
+        pass
     App().mainloop()
