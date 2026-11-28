@@ -509,7 +509,7 @@ def do_zunda_vc(wav, workdir, outdir, stem_name, fmt, shifts=1,
 #   target_f0: その声の F0 中央値 (Hz)。キー自動調整の目標になる。
 #   embedder : 任意。学習時と違う embedder のモデルだけ指定する
 #              (既定の contentvec で学習したモデルは指定なし)。
-# 推論は rvc\venv の Python で rvc_infer.py を起動し、Applio に任せる。
+# 推論は共通 venv の Python で rvc_infer.py を起動し、Applio に任せる。
 # 承認済みレシピ (手作業変換で合格した条件):
 #   RMVPE / index-rate 0.75 / protect 0.5、音程は F0 実測で自動合わせ
 #   (±12 クランプ)、曲は ボーカル 1.05 / 伴奏 0.85 + リミッタで合成。
@@ -518,8 +518,8 @@ RVC_INFER = os.path.join(BASE, "rvc_infer.py")
 
 
 def _rvc_venv_python():
-    cand = os.path.join(os.path.dirname(BASE), "rvc", "venv",
-                        "Scripts", "python.exe")
+    # v1.6.0: RVC も共通 venv (BASE\venv) で動かす
+    cand = os.path.join(BASE, "venv", "Scripts", "python.exe")
     return cand if os.path.exists(cand) else None
 
 

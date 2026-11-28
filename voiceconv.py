@@ -14,9 +14,10 @@ import sys
 import time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-VC_EXE = os.path.join(BASE, "vc_venv", "Scripts", "seed-vc-infer-v1.exe")
-VC_PKG = os.path.join(BASE, "vc_venv", "Lib", "site-packages", "seed_vc")
+VC_EXE = os.path.join(BASE, "venv", "Scripts", "seed-vc-infer-v1.exe")
+VC_PKG = os.path.join(BASE, "venv", "Lib", "site-packages", "seed_vc")
 VC_BIN = os.path.join(BASE, "vc_bin")
+VC_SHIM = os.path.join(BASE, "vc_shim")
 VC_REF = os.path.join(BASE, "vc_ref.wav")
 
 
@@ -158,7 +159,7 @@ def convert_vocal(source_wav, workdir, semi_tone_shift=0,
     os.makedirs(outdir, exist_ok=True)
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = VC_PKG
+    env["PYTHONPATH"] = VC_SHIM + os.pathsep + VC_PKG
     env["HYDRA_FULL_ERROR"] = "1"
     env["PATH"] = VC_BIN + os.pathsep + env.get("PATH", "")
     # Seed-VC (Python 製) がパス中の絵文字などを print しても

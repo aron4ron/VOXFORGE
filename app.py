@@ -43,7 +43,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -219,9 +219,9 @@ def scan_builtin_refs():
 
 
 # 学習モデル (RVC) の置き場所と実行環境
+# v1.6.0 から実行環境は全エンジン共通の venv (BASE\venv) に統合された
 RVC_MODELS_DIR = os.path.join(BASE, "rvc_models")
-RVC_VENV_PY = os.path.join(os.path.dirname(BASE), "rvc", "venv",
-                           "Scripts", "python.exe")
+RVC_VENV_PY = os.path.join(BASE, "venv", "Scripts", "python.exe")
 
 
 def scan_rvc_models():
@@ -275,26 +275,27 @@ SETUP_LOG_PATH = os.path.join(SETUP_DIR, "install.log")
 SETUP_STEP_LABELS = {
     "python": "Python 3.12 の準備",
     "venv": "変換エンジン（分離など）の構築",
-    "vc_venv": "Seed-VC の変換環境の構築",
+    "vc_venv": "Seed-VC の変換部品の構築",
     "vc_bin": "ffmpeg の準備",
     "voicevox": "VOICEVOX エンジンのダウンロードと展開",
     "applio": "RVC（Applio）のダウンロード",
-    "rvc_venv": "RVC の変換環境の構築",
+    "rvc_venv": "RVC の変換部品の構築",
     "rvc_models_dl": "RVC ベースモデルのダウンロード",
 }
 
-# 表示用の容量はインストーラーの表記 (11.2 GB / +10.5 GB / +10.3 GB) に合わせる
+# 表示用の容量はインストーラーの表記 (9.9 GB / +0.8 GB / +5.5 GB) に合わせる
+# v1.6.0 で venv を全エンジン共通に統合したため、追加分の容量は小さくなった
 SETUP_GROUPS = [
     {"key": "engine", "title": "分離・読み上げエンジン",
-     "size": "約 11.2 GB",
+     "size": "約 9.6 GB",
      "desc": "曲を「歌声」と「伴奏」に分ける機能（Demucs）と、文章を読み上げる機能（VOICEVOX）が使えるようになります",
      "steps": ["python", "venv", "voicevox"]},
     {"key": "seedvc", "title": "キャラクターに歌わせる（ずんだもん等）",
-     "size": "約 10.5 GB",
+     "size": "約 0.8 GB",
      "desc": "短い声のサンプルを元に、ずんだもん等のキャラクターの声で曲を歌わせる機能です（参照ボイス方式／Seed-VC）",
      "steps": ["vc_venv", "vc_bin"]},
     {"key": "rvc", "title": "学習モデルで歌わせる（RVC）",
-     "size": "約 10.3 GB",
+     "size": "約 5.5 GB",
      "desc": "自分で学習させた声のモデルで歌わせたり、声のモデルを作ったりする機能です",
      "steps": ["applio", "rvc_venv", "rvc_models_dl"]},
 ]
@@ -326,8 +327,9 @@ def _setup_step_done(step):
     if step == "venv":
         return os.path.exists(VENV_PY)
     if step == "vc_venv":
+        # v1.6.0: Seed-VC は共通 venv の中に入る。実行ファイルの有無で判定
         return os.path.exists(os.path.join(
-            BASE, "vc_venv", "Scripts", "python.exe"))
+            BASE, "venv", "Scripts", "seed-vc-infer-v1.exe"))
     if step == "vc_bin":
         return os.path.exists(os.path.join(BASE, "vc_bin", "ffmpeg.exe"))
     if step == "voicevox":
@@ -341,7 +343,10 @@ def _setup_step_done(step):
         return os.path.exists(os.path.join(root, "rvc", "Applio",
                                            "core.py"))
     if step == "rvc_venv":
-        return os.path.exists(RVC_VENV_PY)
+        # v1.6.0: RVC の部品も共通 venv の中に入る。venv 本体だけでは
+        # 判定できないので、RVC セット固有のパッケージ (faiss) を見る
+        return os.path.exists(RVC_VENV_PY) and os.path.isdir(
+            os.path.join(BASE, "venv", "Lib", "site-packages", "faiss"))
     if step == "rvc_models_dl":
         return os.path.exists(os.path.join(
             root, "rvc", "Applio", "rvc", "models", "predictors",
@@ -357,7 +362,7 @@ def rvc_env_installed():
     """RVC の実行環境が入っているか。ヘッダーのステータス表示は
     この判定に統一する (追加セットアップの RVC グループ検出と
     完全に同じ基準: setup\\state の .done マーカーか、実物の
-    Applio core.py / rvc venv / rmvpe.pt のどちらか)。
+    Applio core.py / 共通 venv の RVC 部品 / rmvpe.pt のどちらか)。
     配置は {root}\\rvc 前提で、配布レイアウト ({app}\\rvc) でも
     自前レイアウト (C:\\Users\\aron\\rvc) でも同じ相対位置になる。
     以前ヘッダーは「学習モデルが1つ以上あること」まで要求して
@@ -3225,9 +3230,18 @@ class App(_Base):
 
     def _run_engine(self, cmd):
         try:
+            # vc_shim\sitecustomize.py (torchaudio.save の soundfile
+            # フォールバック) をエンジン側プロセスにだけ効かせる。
+            # venv の site-packages には置かない (PyInstaller が解析して
+            # torch 一式を同梱してしまうため)。
+            env = dict(os.environ)
+            pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = os.path.join(BASE, "vc_shim") + \
+                (os.pathsep + pp if pp else "")
             self.proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace",
+                env=env,
                 creationflags=subprocess.CREATE_NO_WINDOW)
             for line in self.proc.stdout:
                 self.msg_queue.put(line.rstrip("\n"))
