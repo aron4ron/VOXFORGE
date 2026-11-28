@@ -42,7 +42,7 @@ SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 # --- バージョンと更新チェック (GitHub Releases、通知のみ・自動更新はしない) ---
 APP_VERSION = "1.4.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
-                    "otohen-koubou/releases/latest")
+                    "VOXFORGE/releases/latest")
 
 
 def _version_tuple(s):
@@ -65,7 +65,7 @@ def _fetch_latest_version():
     try:
         req = urllib.request.Request(
             UPDATE_CHECK_URL,
-            headers={"User-Agent": f"otohen-koubou/{APP_VERSION}",
+            headers={"User-Agent": f"VOXFORGE/{APP_VERSION}",
                      "Accept": "application/vnd.github+json"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
