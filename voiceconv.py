@@ -30,11 +30,21 @@ def _progress(pct):
 
 
 def _ffmpeg():
+    # v1.6.1: engine.py の ffmpeg_exe と同じ順序で実在するものを探す
+    cands = []
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        cands.append(imageio_ffmpeg.get_ffmpeg_exe())
     except Exception:
-        return shutil.which("ffmpeg") or "ffmpeg"
+        pass
+    cands.append(os.path.join(BASE, "vc_bin", "ffmpeg.exe"))
+    w = shutil.which("ffmpeg")
+    if w:
+        cands.append(w)
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return "ffmpeg"
 
 
 def _duration_sec(path):

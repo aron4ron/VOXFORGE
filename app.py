@@ -43,7 +43,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -289,11 +289,11 @@ SETUP_GROUPS = [
     {"key": "engine", "title": "分離・読み上げエンジン",
      "size": "約 9.6 GB",
      "desc": "曲を「歌声」と「伴奏」に分ける機能（Demucs）と、文章を読み上げる機能（VOICEVOX）が使えるようになります",
-     "steps": ["python", "venv", "voicevox"]},
+     "steps": ["python", "venv", "vc_bin", "voicevox"]},
     {"key": "seedvc", "title": "キャラクターに歌わせる（ずんだもん等）",
      "size": "約 0.8 GB",
      "desc": "短い声のサンプルを元に、ずんだもん等のキャラクターの声で曲を歌わせる機能です（参照ボイス方式／Seed-VC）",
-     "steps": ["vc_venv", "vc_bin"]},
+     "steps": ["vc_venv"]},
     {"key": "rvc", "title": "学習モデルで歌わせる（RVC）",
      "size": "約 5.5 GB",
      "desc": "自分で学習させた声のモデルで歌わせたり、声のモデルを作ったりする機能です",
@@ -1132,6 +1132,14 @@ class App(_Base):
             command=self._on_rvc_menu)
         self.rvc_menu.pack(side="left")
         self.fonts.append((self.rvc_menu, 14, "bold"))
+        self.rvc_open_btn = ctk.CTkButton(
+            self.rvc_row2, text="フォルダを開く", width=104, height=38,
+            corner_radius=19, fg_color="#454545", hover_color="#565656",
+            border_color="#5F5F5F", border_width=2,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_rvc_model_folder)
+        self.rvc_open_btn.pack(side="left", padx=(8, 0))
+        self.fonts.append((self.rvc_open_btn, 12, "bold"))
         self.rvc_note = self._label(
             self.vc_note_panel, "", 11, "normal", SUB, wraplength=400)
         self.rvc_note.pack(anchor="w", padx=14, pady=(0, 4))
@@ -1807,6 +1815,20 @@ class App(_Base):
         name = getattr(self, "_rvc_label2name", {}).get(label, "")
         if name:
             self._set_rvc_model(name)
+
+    def _open_rvc_model_folder(self):
+        """選択中の学習モデルのフォルダをエクスプローラで開く。
+        モデル未選択・フォルダが無いときは rvc_models フォルダ自体を開く。"""
+        try:
+            os.makedirs(RVC_MODELS_DIR, exist_ok=True)
+            target = RVC_MODELS_DIR
+            if self.rvc_model:
+                cand = os.path.join(RVC_MODELS_DIR, self.rvc_model)
+                if os.path.isdir(cand):
+                    target = cand
+            os.startfile(target)
+        except Exception:
+            pass
 
     def _set_rvc_model(self, name):
         if name not in [m["name"] for m in self.rvc_models]:

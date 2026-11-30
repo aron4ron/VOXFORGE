@@ -40,12 +40,36 @@ def done(path):
     print(f"DONE {path}", flush=True)
 
 
+_FFMPEG_CACHE = None
+
+
 def ffmpeg_exe():
+    """ffmpeg の実体を探す。venv 内の imageio-ffmpeg → vc_bin の予備 →
+    PATH の順に、実在するものだけを使う。どれも無ければ、何が足りないか
+    分かる形で落とす (v1.6.1: 友達PCで imageio-ffmpeg の実体だけが
+    消えている事例があり、素の [WinError 2] では原因が分からなかった)。"""
+    global _FFMPEG_CACHE
+    if _FFMPEG_CACHE:
+        return _FFMPEG_CACHE
+    cands = []
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        cands.append(imageio_ffmpeg.get_ffmpeg_exe())
     except Exception:
-        return shutil.which("ffmpeg") or "ffmpeg"
+        pass
+    cands.append(os.path.join(BASE, "vc_bin", "ffmpeg.exe"))
+    w = shutil.which("ffmpeg")
+    if w:
+        cands.append(w)
+    for c in cands:
+        if c and os.path.exists(c):
+            _FFMPEG_CACHE = c
+            return c
+    raise RuntimeError(
+        "音声変換ツール（ffmpeg）が見つかりませんでした。"
+        "「追加セットアップ」で「失敗した工程だけやり直す」を実行してください"
+        "（ウイルス対策ソフトに消されている場合は、そちらの保護の履歴からの"
+        "復元も必要です）")
 
 
 def child_env(extra=None):
@@ -58,6 +82,11 @@ def child_env(extra=None):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
+    # v1.6.1: vc_bin に ffmpeg があれば PATH の先頭に足す。Applio など
+    # PATH から ffmpeg を探す子プロセスにも届くようにするため。
+    vc_bin = os.path.join(BASE, "vc_bin")
+    if os.path.exists(os.path.join(vc_bin, "ffmpeg.exe")):
+        env["PATH"] = vc_bin + os.pathsep + env.get("PATH", "")
     if extra:
         env.update(extra)
     return env
@@ -505,10 +534,10 @@ def do_zunda_vc(wav, workdir, outdir, stem_name, fmt, shifts=1,
 # ---------- 学習モデル (RVC) 方式 ----------
 # 学習済みモデルは otohen\rvc_models\<名前>\ に置く:
 #   <モデル>.pth / <モデル>.index / model.json
-# model.json の例: {"display": "my_model", "target_f0": 150.0}
+# model.json の例: {"display": "SHAKA_clean", "target_f0": 115.5}
 #   target_f0: その声の F0 中央値 (Hz)。キー自動調整の目標になる。
 #   embedder : 任意。学習時と違う embedder のモデルだけ指定する
-#              (既定の contentvec で学習したモデルは指定なし)。
+#              (SHAKA_clean は既定の contentvec なので指定なし)。
 # 推論は共通 venv の Python で rvc_infer.py を起動し、Applio に任せる。
 # 承認済みレシピ (手作業変換で合格した条件):
 #   RMVPE / index-rate 0.75 / protect 0.5、音程は F0 実測で自動合わせ
@@ -588,7 +617,9 @@ def _rvc_key_plan(source_wav, target_f0, fallback_key):
     伴奏は無加工)。|S| > 12 の場合はボーカルを S 全量シフトし、
     伴奏を残差だけ移調してボーカルと伴奏のキーを一致させる
     (例: S=-17 なら声 -17 / 伴奏 -5)。RVC の pitch 指定は ±12 を
-    超えても効くことを実測で確認済み (2026-11-26)。
+    超えても効くことを実測で確認済み (2026-11-26、hibari で
+    pitch=-17 を指定すると変換後 F0 中央値が 209.8 → 133.5 Hz と
+    目標 144.7 Hz 付近まで下がった)。
 
     戻り値: (infer_pitch, accomp_shift)
       accomp_shift: 伴奏の移調量 (半音、-6..+6)。0 でない場合、
@@ -636,7 +667,7 @@ def _transpose_accomp(accomp_wav, workdir, semis):
 
 
 def run_rvc_infer(source_wav, workdir, model, pitch, p_start=40, p_end=85):
-    """rvc\\venv の Python で rvc_infer.py を起動し、Applio で推論する。
+    """共通 venv の Python で rvc_infer.py を起動し、Applio で推論する。
     変換後 WAV のパスを返す。"""
     py = _rvc_venv_python()
     if not py:
@@ -688,12 +719,11 @@ def run_rvc_infer(source_wav, workdir, model, pitch, p_start=40, p_end=85):
 
 
 # ---------- RVC ボーカルの自動音量合わせ ----------
-# 学習素材の音量が小さいモデルでは、変換後のボーカルが
-# そのまま小さく出て伴奏に埋もれてしまう (実測で -28 LUFS まで
-# 小さい例があった)。
+# 学習素材の音量が小さいモデル (hibari 等) では、変換後のボーカルが
+# そのまま小さく出て伴奏に埋もれてしまう (hibari 実測 -28 LUFS)。
 # ミックス前にボーカルのラウドネスを測り、目標 (-15 LUFS: 健全な
 # モデルの実測水準) から大きく外れている時だけレベルを整える。
-# 目標付近のモデル (実測 -15 LUFS 前後) は無加工で通し、
+# 目標付近のモデル (SHAKA_clean 実測 -15.3 LUFS 等) は無加工で通し、
 # 手作業で合格した音を変えない。測定・加工に失敗した場合は元の
 # ファイルのまま続行し、変換処理自体は止めない。
 # ゲインの適用は「測定値から計算した固定ゲイン + alimiter (ピーク
@@ -910,8 +940,8 @@ def _vv_synth_to_file(text, out_wav, speaker=13):
     """VOICEVOX の読み上げ合成 (audio_query → synthesis) で WAV を作る。
     ベース音声は呼び出し側がモデルの性別に合わせて選ぶ
     (女性モデル→四国めたん speaker=2 / 男性モデル・性別なし→
-    青山龍星 speaker=13)。2026-11-22 の滑舌切り分け比較で
-    男性ベースが一番良いと判定されたのが青山龍星の根拠
+    青山龍星 speaker=13)。2026-11-22 の滑舌切り分け比較で Suzu が
+    「男性ベースが一番いい」と判定したのが青山龍星の根拠
     (音程は F0 実測で目標へ自動合わせするので、低い男性声を
     ベースにした方が変換の負担が小さい)。"""
     import urllib.parse
@@ -985,7 +1015,7 @@ def do_tts_rvc(args):
         raise RuntimeError("読み上げる文章が空です")
     # 読み上げの土台の声はモデルの性別 (model.json の gender) に
     # 合わせる: 女性モデル→四国めたん (2)、男性モデル→青山龍星 (13)。
-    # gender が無いモデルは v1.3.0 までの挙動
+    # gender が無いモデル (SHAKA_clean など) は v1.3.0 までの挙動
     # (青山龍星) をそのまま維持する。
     speaker = 2 if model.get("gender") == "female" else 13
     seg_wavs = []
@@ -1016,7 +1046,7 @@ def do_tts_rvc(args):
 
 # ---------------- モデルの学習 (RVC) ----------------
 # アプリから Applio をヘッドレスで回す学習パイプライン。手順と条件は
-# 2026-11-21 の手動学習で検証済みのものと同じ:
+# 2026-11-21 の手動学習 (SHAKA_clean) で検証済みのものと同じ:
 #   素材クリーニング (無音圧縮 + レベル整え) → core.py preprocess →
 #   extract (rmvpe / contentvec) → train (40k / HiFi-GAN / batch 6)
 #   → 最終 .pth と .index を rvc_models\<名前> に配置する。
@@ -1028,7 +1058,7 @@ TRAIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 
 def _clean_dataset_audio(src_wav, dst_wav):
     """学習素材のクリーニング: 無音区間を圧縮し、レベルをそろえる。
-    効果が確認できた方法の踏襲 (VAD しきい値は
+    SHAKA_clean で効果が確認できた方法の踏襲 (VAD しきい値は
     ピーク-42dB を -60〜-38 にクランプ、0.4秒以下の間はつなぐ、
     前後 0.12 秒のパディング、0.6 秒未満の断片は捨てる)。
     声の部分が 10 秒未満しか取れなければ None を返す。"""
@@ -1135,7 +1165,7 @@ def _run_applio_stage(py, argv, log_path, status_text,
 def do_train_rvc(args):
     """モデルの学習: 素材 → クリーニング → Applio 前処理/抽出/学習 →
     rvc_models へ配置 (model.json に target_f0 と gender を記録)。
-    学習条件は検証済みのレシピ固定
+    学習条件は SHAKA_clean で検証済みのレシピ固定
     (40k / HiFi-GAN / batch 6 / rmvpe / contentvec)。"""
     name = (args.train_name or "").strip()
     if not TRAIN_NAME_RE.match(name):
