@@ -79,6 +79,9 @@ def make_changer(args):
         except Exception:
             pass
     block_frame = int(round(args.block * SR))
+    extra = {}
+    if getattr(args, "device", ""):
+        extra["device"] = args.device
     changer = VoiceChanger(
         block_frame=block_frame,
         cross_fade_overlap_size=0.05,
@@ -93,6 +96,7 @@ def make_changer(args):
         vad_sensitivity=1,
         vad_frame_ms=30,
         sid=0,
+        **extra,
     )
     return changer
 
@@ -351,8 +355,8 @@ class Streamer:
                     except Exception:
                         pass
             n += 1
-            if n % 8 == 0:
-                recent = self.times[-8:]
+            if n % 2 == 0:
+                recent = self.times[-2:]
                 print(f"RT_STAT infer_ms={sum(recent) / len(recent):.1f} "
                       f"vol={vol:.3f} under={self.underruns}", flush=True)
 
@@ -456,6 +460,7 @@ def main():
     ap.add_argument("--protect", type=float, default=0.5)
     ap.add_argument("--gate", type=float, default=-50.0)
     ap.add_argument("--block", type=float, default=0.25)
+    ap.add_argument("--device", default="")
     ap.add_argument("--input-device", type=int, default=None)
     ap.add_argument("--output-device", type=int, default=None)
     ap.add_argument("--monitor-device", type=int, default=None)

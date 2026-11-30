@@ -44,7 +44,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "1.6.4"
+APP_VERSION = "1.6.5"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -603,6 +603,10 @@ class App(_Base):
         except Exception:
             self.rt_index_rate = 0.75
         try:
+            self.rt_protect = float(self.settings.get("rt_protect", 0.5))
+        except Exception:
+            self.rt_protect = 0.5
+        try:
             self.rt_gate = float(self.settings.get("rt_gate", -50))
         except Exception:
             self.rt_gate = -50.0
@@ -612,6 +616,12 @@ class App(_Base):
             self.rt_block = 0.25
         if self.rt_block not in (0.15, 0.25, 0.4):
             self.rt_block = 0.25
+        self.process_device = str(
+            self.settings.get("process_device",
+                              self.settings.get("rt_device", "cuda")))
+        if self.process_device not in ("cuda", "cpu"):
+            self.process_device = "cuda"
+        self.rt_device_actual = ""   # エンジンが報告した実際の処理デバイス
         self.rt_proc = None          # rt_engine のプロセス
         self.rt_active_model = ""    # エンジン側で実際に読み込み済みのモデル
         self.rt_pending_model = None  # 切り替えを依頼中のモデル名
@@ -994,6 +1004,7 @@ class App(_Base):
         col_b = ctk.CTkFrame(cols, fg_color=BG, width=450)
         col_b.pack(side="left", fill="y", padx=(0, 5))
         col_b.pack_propagate(False)
+        self.center_col_b = col_b
         col_c = ctk.CTkFrame(cols, fg_color=BG)
         col_c.pack(side="left", fill="both", expand=True, padx=(5, 0))
         self.right_col = col_c
@@ -1530,17 +1541,29 @@ class App(_Base):
         self._label(
             self.rt_panel,
             "マイクの声を、選んだモデルにその場で変換して出力デバイスへ流します。Discordで使うときは、出力に「CABLE Input」を選んで、Discord側のマイクを「CABLE Output」にしてね。",
-            12, "normal", SUB, wraplength=400).pack(
+            12, "normal", SUB, wraplength=880).pack(
             anchor="w", padx=14, pady=(0, 6))
 
-        def _rt_row(title):
-            f = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
+        # v1.6.5 UI見直し: パネル内を2列にして縦の長さを半分にする
+        # (左=デバイス系、右=スライダー系、下段=状態と開始ボタン)
+        rt_cols = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
+        # padx を空けないと内側の列が外枠のボーダー (縦ライン) に
+        # かぶって消してしまう (2026-11-30 Suzu 指摘)
+        rt_cols.pack(fill="x", padx=6)
+        rt_left = ctk.CTkFrame(rt_cols, fg_color=PANEL2, width=480)
+        rt_left.pack(side="left", fill="y")
+        rt_left.pack_propagate(False)
+        rt_right = ctk.CTkFrame(rt_cols, fg_color=PANEL2)
+        rt_right.pack(side="left", fill="both", expand=True)
+
+        def _rt_row(title, parent=None):
+            f = ctk.CTkFrame(parent or self.rt_panel, fg_color=PANEL2)
             f.pack(fill="x", padx=14, pady=2)
             self._label(f, title, 13, "bold").pack(anchor="w",
                                                    pady=(0, 3))
             return f
 
-        mrow = _rt_row("声のモデル")
+        mrow = _rt_row("声のモデル", rt_left)
         mline = ctk.CTkFrame(mrow, fg_color=PANEL2)
         mline.pack(fill="x")
         _rt_displays = [m["display"] for m in self.rvc_models]
@@ -1562,21 +1585,21 @@ class App(_Base):
         self.rt_folder_btn.pack(side="left", padx=(8, 0))
         self.fonts.append((self.rt_folder_btn, 12, "bold"))
 
-        drow = _rt_row("マイク（入力デバイス）")
+        drow = _rt_row("マイク（入力デバイス）", rt_left)
         self.rt_in_menu = ctk.CTkOptionMenu(
             drow, values=["（読み込み中…）"], width=380, height=36,
             corner_radius=16, fg_color="#242424", button_color="#454545",
             command=lambda v: self._rt_set_dev("in", v))
         self.rt_in_menu.pack(fill="x")
         self.fonts.append((self.rt_in_menu, 12, "normal"))
-        orow = _rt_row("出力デバイス")
+        orow = _rt_row("出力デバイス", rt_left)
         self.rt_out_menu = ctk.CTkOptionMenu(
             orow, values=["（読み込み中…）"], width=380, height=36,
             corner_radius=16, fg_color="#242424", button_color="#454545",
             command=lambda v: self._rt_set_dev("out", v))
         self.rt_out_menu.pack(fill="x")
         self.fonts.append((self.rt_out_menu, 12, "normal"))
-        monrow = _rt_row("モニター（自分の耳で聞く出力・任意）")
+        monrow = _rt_row("モニター（自分の耳で聞く出力・任意）", rt_left)
         mrow2 = ctk.CTkFrame(monrow, fg_color=PANEL2)
         mrow2.pack(fill="x")
         self.rt_mon_menu = ctk.CTkOptionMenu(
@@ -1592,8 +1615,19 @@ class App(_Base):
         self.rt_dev_btn.pack(side="left", padx=(8, 0))
         self.fonts.append((self.rt_dev_btn, 12, "bold"))
 
+        lrow = _rt_row("入力レベル", rt_left)
+        lline = ctk.CTkFrame(lrow, fg_color=PANEL2)
+        lline.pack(fill="x")
+        self.rt_level_bar = ctk.CTkProgressBar(
+            lline, width=280, height=10, corner_radius=5,
+            progress_color=ACCENT, fg_color="#242424")
+        self.rt_level_bar.set(0)
+        self.rt_level_bar.pack(side="left")
+        self.rt_level_label = self._label(lline, "--- dB", 12, "bold")
+        self.rt_level_label.pack(side="left", padx=(10, 0))
+
         def _rt_slider(title, from_, to, steps, val, cmd, fmt):
-            f = _rt_row(title)
+            f = _rt_row(title, rt_right)
             line = ctk.CTkFrame(f, fg_color=PANEL2)
             line.pack(fill="x")
             s = ctk.CTkSlider(line, from_=from_, to=to,
@@ -1612,12 +1646,16 @@ class App(_Base):
         self.rt_index_slider, self.rt_index_label = _rt_slider(
             "Index率（モデルの声の濃さ）", 0, 1, 20, self.rt_index_rate,
             self._rt_set_index_rate, lambda v: f"{float(v):.2f}")
+        self.rt_protect_slider, self.rt_protect_label = _rt_slider(
+            "Protect（子音の保護・小さいほど変換が強い）", 0, 0.5, 50,
+            self.rt_protect, self._rt_set_protect,
+            lambda v: f"{float(v):.2f}")
         self.rt_gate_slider, self.rt_gate_label = _rt_slider(
             "ノイズゲート（小さい音を変換しない）", -60, -20, 40,
             self.rt_gate, self._rt_set_gate,
             lambda v: f"{int(round(v))} dB")
 
-        brow = _rt_row("ブロック長（小さいほど遅延が小さい）")
+        brow = _rt_row("ブロック長（小さいほど遅延が小さい）", rt_right)
         bbtns = ctk.CTkFrame(brow, fg_color=PANEL2)
         bbtns.pack(fill="x")
         self.rt_block_buttons = {}
@@ -1631,11 +1669,26 @@ class App(_Base):
             self.fonts.append((b, 14, "bold"))
         self._rt_set_block(self.rt_block)
 
+        drow2 = _rt_row("処理デバイス（変更は次回の変換開始から）", rt_right)
+        dbtns = ctk.CTkFrame(drow2, fg_color=PANEL2)
+        dbtns.pack(fill="x")
+        self.rt_device_buttons = {}
+        for dv, dl in (("cuda", "GPU（速い）"), ("cpu", "CPU")):
+            b = ctk.CTkButton(dbtns, text=dl, width=110, height=36,
+                              corner_radius=18, fg_color="#454545",
+                              border_color="#5F5F5F", border_width=2,
+                              command=lambda v=dv: self._rt_set_device(v))
+            b.pack(side="left", padx=3)
+            self.rt_device_buttons[dv] = b
+            self.fonts.append((b, 14, "bold"))
+        self._rt_set_device(self.process_device)
+        self._rt_apply_profile()
+
         self.rt_status_label = self._label(
-            self.rt_panel, "待機中", 13, "bold", SUB, wraplength=400)
+            self.rt_panel, "待機中", 13, "bold", SUB, wraplength=880)
         self.rt_status_label.pack(anchor="w", padx=14, pady=(8, 2))
         self.rt_note = self._label(
-            self.rt_panel, "", 11, "normal", SUB, wraplength=400)
+            self.rt_panel, "", 11, "normal", SUB, wraplength=880)
         self.rt_note.pack(anchor="w", padx=14, pady=(0, 12))
 
     # ---------- リアルタイム変換 (v1.6.4) ----------
@@ -1645,6 +1698,14 @@ class App(_Base):
         pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = os.path.join(BASE, "vc_shim") + \
             (os.pathsep + pp if pp else "")
+        # 処理デバイス設定: CPU の時は CUDA を見えなくして、Demucs /
+        # Seed-VC / RVC / 学習 (Applio) の全エンジンに CPU へ落とさせる。
+        # 空文字だと torch が device_count=0 なのに is_available()=True を
+        # 返す不整合で Applio が落ちるため、"-1" を使う (実測で確認済み)。
+        if getattr(self, "process_device", "cuda") == "cpu":
+            env["CUDA_VISIBLE_DEVICES"] = "-1"
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = "0"
         return env
 
     @staticmethod
@@ -1753,6 +1814,8 @@ class App(_Base):
             self.rt_status_label.configure(
                 text=f"モデル「{self.rt_model}」に切り替え中…"
                      "（数秒かかります）")
+        # モデル別の設定メモリ: このモデル用に覚えた値があれば戻す
+        self._rt_apply_profile()
 
     def _rt_revert_model_menu(self):
         """切り替え失敗時などにメニュー表示を読み込み済みモデルへ戻す。"""
@@ -1819,6 +1882,7 @@ class App(_Base):
         self.settings["rt_pitch"] = self.rt_pitch
         save_settings(self.settings)
         self._rt_send(f"pitch={self.rt_pitch}")
+        self._rt_save_profile()
 
     def _rt_set_index_rate(self, v):
         self.rt_index_rate = round(float(v), 2)
@@ -1830,6 +1894,53 @@ class App(_Base):
         self.settings["rt_index_rate"] = self.rt_index_rate
         save_settings(self.settings)
         self._rt_send(f"index_rate={self.rt_index_rate}")
+        self._rt_save_profile()
+
+    def _rt_set_protect(self, v):
+        self.rt_protect = round(float(v), 2)
+        try:
+            self.rt_protect_label.configure(
+                text=f"{self.rt_protect:.2f}")
+        except Exception:
+            pass
+        self.settings["rt_protect"] = self.rt_protect
+        save_settings(self.settings)
+        self._rt_send(f"protect={self.rt_protect}")
+        self._rt_save_profile()
+
+    def _rt_save_profile(self):
+        """モデル別の設定メモリ: 今のピッチ/Index/Protect を、選択中の
+        モデルのプロファイルとして覚える。"""
+        if not getattr(self, "rt_model", ""):
+            return
+        profs = self.settings.get("rt_profiles") or {}
+        profs[self.rt_model] = {
+            "pitch": self.rt_pitch,
+            "index_rate": self.rt_index_rate,
+            "protect": self.rt_protect,
+        }
+        self.settings["rt_profiles"] = profs
+        save_settings(self.settings)
+
+    def _rt_apply_profile(self):
+        """選択中モデルのプロファイルがあればスライダーへ反映する。"""
+        prof = (self.settings.get("rt_profiles") or {}).get(
+            getattr(self, "rt_model", ""))
+        if not prof:
+            return
+        pitch = int(prof.get("pitch", self.rt_pitch))
+        index = float(prof.get("index_rate", self.rt_index_rate))
+        protect = float(prof.get("protect", self.rt_protect))
+        for slider, val in ((self.rt_pitch_slider, pitch),
+                            (self.rt_index_slider, index),
+                            (self.rt_protect_slider, protect)):
+            try:
+                slider.set(val)
+            except Exception:
+                pass
+        self._rt_set_pitch(pitch)
+        self._rt_set_index_rate(index)
+        self._rt_set_protect(protect)
 
     def _rt_set_gate(self, v):
         self.rt_gate = float(int(round(float(v))))
@@ -1847,6 +1958,25 @@ class App(_Base):
         save_settings(self.settings)
         for bv, b in getattr(self, "rt_block_buttons", {}).items():
             self._chip(b, bv == self.rt_block)
+
+    def _rt_set_device(self, v):
+        """処理デバイス (GPU/CPU) は全モード共通の設定。RT パネルと
+        ⚙設定ダイアログの両方のチップがこの1つの値を指す。"""
+        self.process_device = v
+        self.settings["process_device"] = self.process_device
+        save_settings(self.settings)
+        self._paint_device_chips()
+        if self.rt_proc:
+            self.rt_status_label.configure(
+                text="処理デバイスの変更は次回の変換開始から適用されます")
+
+    def _paint_device_chips(self):
+        for attr in ("rt_device_buttons", "device_buttons"):
+            for dv, b in getattr(self, attr, {}).items():
+                try:
+                    self._chip(b, dv == self.process_device)
+                except Exception:
+                    pass
 
     def _rt_model_files(self, name=None):
         """指定モデル (省略時は選択中) の (pth, index) を返す。
@@ -1896,9 +2026,10 @@ class App(_Base):
         cmd = [RVC_VENV_PY, RT_ENGINE, "--pth", pth,
                "--pitch", str(self.rt_pitch),
                "--index-rate", str(self.rt_index_rate),
-               "--protect", "0.5",
+               "--protect", str(self.rt_protect),
                "--gate", str(self.rt_gate),
                "--block", str(self.rt_block),
+               "--device", self.process_device,
                "--input-device", str(in_idx),
                "--output-device", str(out_idx)]
         if index:
@@ -1961,6 +2092,12 @@ class App(_Base):
         self.rt_pending_model = None
         self.rt_active_mon = ""
         self.rt_pending_mon = None
+        self.rt_device_actual = ""
+        try:
+            self.rt_level_bar.set(0)
+            self.rt_level_label.configure(text="--- dB")
+        except Exception:
+            pass
         self.rt_stopping_at = None
         try:
             self.rt_status_label.configure(text="待機中")
@@ -1987,7 +2124,10 @@ class App(_Base):
                         pass
                 elif kind == "line":
                     line = payload
-                    if line.startswith("RT_READY"):
+                    if line.startswith("Realtime computation device:"):
+                        self.rt_device_actual = "GPU" \
+                            if "cuda" in line else "CPU"
+                    elif line.startswith("RT_READY"):
                         self.rt_status_label.configure(
                             text="変換中（マイクの声が変換されています）")
                         self.status_label.configure(
@@ -2020,13 +2160,30 @@ class App(_Base):
                             text=f"変換中（モデル: {name}）")
                     elif line.startswith("RT_STAT"):
                         ms = ""
+                        vol = None
                         for part in line.split():
                             if part.startswith("infer_ms="):
                                 ms = part.split("=", 1)[1]
+                            elif part.startswith("vol="):
+                                try:
+                                    vol = float(part.split("=", 1)[1])
+                                except Exception:
+                                    vol = None
+                        if vol is not None:
+                            db = 20 * math.log10(max(vol, 0.0001))
+                            db = max(-60.0, min(0.0, db))
+                            try:
+                                self.rt_level_bar.set((db + 60) / 60)
+                                self.rt_level_label.configure(
+                                    text=f"{db:.0f} dB")
+                            except Exception:
+                                pass
                         if ms:
+                            dev = f"・{self.rt_device_actual}" \
+                                if self.rt_device_actual else ""
                             self.rt_status_label.configure(
                                 text=f"変換中（推論 {ms} ms / "
-                                     f"{int(self.rt_block * 1000)} ms）")
+                                     f"{int(self.rt_block * 1000)} ms{dev}）")
                     elif line.startswith("RT_ERROR"):
                         if self.rt_proc:
                             messagebox.showerror(
@@ -2083,6 +2240,28 @@ class App(_Base):
             self.chime_buttons[cv] = b
             self.fonts.append((b, 14, "bold"))
         self._set_chime(self.chime)
+        self._label(dlg, "処理デバイス", 15, "bold").pack(
+            anchor="w", padx=18, pady=(12, 2))
+        self._label(
+            dlg,
+            "モデル学習・声の変換・分離・リアルタイム変換の処理先です。"
+            "GPUが速いです。画像生成などでGPUが混んでいる時はCPUにも"
+            "できますが、かなり遅くなります。実行中の処理には影響せず、"
+            "次に始める処理から適用されます。",
+            13, "normal", SUB, wraplength=440).pack(
+            anchor="w", padx=18, pady=(0, 4))
+        dbtns2 = ctk.CTkFrame(dlg, fg_color=BG)
+        dbtns2.pack(anchor="w", padx=18, pady=(0, 6))
+        self.device_buttons = {}
+        for dv, dl in (("cuda", "GPU（速い）"), ("cpu", "CPU")):
+            b = ctk.CTkButton(dbtns2, text=dl, width=110, height=36,
+                              corner_radius=18, fg_color="#454545",
+                              border_color="#5F5F5F", border_width=2,
+                              command=lambda v=dv: self._rt_set_device(v))
+            b.pack(side="left", padx=3)
+            self.device_buttons[dv] = b
+            self.fonts.append((b, 14, "bold"))
+        self._paint_device_chips()
         self._label(dlg, "追加セットアップ", 15, "bold").pack(
             anchor="w", padx=18, pady=(12, 2))
         self._label(
@@ -2170,6 +2349,13 @@ class App(_Base):
             self.custom_panel.pack_forget()
         else:
             self.custom_panel.pack(fill="x")
+        # 左列が空になるモードでは列ごと隠して、右側のパネルに横幅を
+        # 譲る (v1.6.5 UI見直し: 余白の割にボタンが画面に入らない問題)
+        if self.mode in ("train", "realtime"):
+            self.center_col_b.pack_forget()
+        else:
+            self.center_col_b.pack(side="left", fill="y", padx=(0, 5),
+                                   before=self.right_col)
         # リアルタイム変換ではファイル選択 (STEP 1) を隠す
         if self.mode == "realtime":
             self.step1_label.configure(
@@ -3929,11 +4115,9 @@ class App(_Base):
             # vc_shim\sitecustomize.py (torchaudio.save の soundfile
             # フォールバック) をエンジン側プロセスにだけ効かせる。
             # venv の site-packages には置かない (PyInstaller が解析して
-            # torch 一式を同梱してしまうため)。
-            env = dict(os.environ)
-            pp = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = os.path.join(BASE, "vc_shim") + \
-                (os.pathsep + pp if pp else "")
+            # torch 一式を同梱してしまうため)。環境変数は _sub_env に集約
+            # (処理デバイスの CUDA_VISIBLE_DEVICES もここから入る)。
+            env = self._sub_env()
             self.proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace",
