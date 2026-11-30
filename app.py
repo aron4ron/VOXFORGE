@@ -39,11 +39,12 @@ else:
 
 VENV_PY = os.path.join(BASE, "venv", "Scripts", "python.exe")
 ENGINE = os.path.join(BASE, "engine.py")
+RT_ENGINE = os.path.join(BASE, "rt_engine.py")
 OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.4"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -137,6 +138,23 @@ def _ellipsis_mid(s, limit):
     tail = (limit - 1) - head
     return s[:head] + "…" + (s[len(s) - tail:] if tail else "")
 
+
+def _wrap_error(msg, width=64):
+    """エラーダイアログ用: 長い1行 (パスや英語ログ) を折り返す。
+    tkinter の messagebox は空白のない長い文字列を折り返せず、
+    文が途中で切れて読めなかった (v1.6.3 での友達の報告) ため、
+    表示前に強制的に改行を入れる。"""
+    import textwrap
+    out = []
+    for line in str(msg).splitlines() or [""]:
+        if len(line) <= width:
+            out.append(line)
+        else:
+            out.extend(textwrap.wrap(
+                line, width=width, break_long_words=True,
+                break_on_hyphens=False) or [""])
+    return "\n".join(out)
+
 def _apply_dwm_round(win):
     """Windows 11: DWM にウィンドウ外枠の角丸 (DWMWCP_ROUND) を明示指定する。
     失敗しても起動に影響させない。"""
@@ -182,6 +200,7 @@ MODES = [
     ("separate", "声と音楽を分ける", "歌声と伴奏に切り離す"),
     ("zunda", "声を変えて歌わせる", "好きな声で歌わせる"),
     ("train", "声のモデルを学習する", "録音から声のモデルを作る"),
+    ("realtime", "リアルタイム変換", "マイクの声をその場で変換"),
 ]
 # ウィンドウの高さ。文字 1.0倍固定で
 # 実測した必要高さ: 分離 723 / 歌わせる RVC 863 / 歌わせる Seed-VC 914
@@ -566,6 +585,42 @@ class App(_Base):
             self.train_epochs = 150
         self.train_name = ""
         self.chime = bool(self.settings.get("chime", True))
+        # --- リアルタイム変換 (v1.6.4) ---
+        self.rt_model = self.settings.get("rt_model", "")
+        if self.rt_model not in [m["name"] for m in self.rvc_models]:
+            self.rt_model = self.rvc_model or (
+                self.rvc_models[0]["name"] if self.rvc_models else "")
+        self.rt_in_dev = str(self.settings.get("rt_in_dev", ""))
+        self.rt_out_dev = str(self.settings.get("rt_out_dev", ""))
+        self.rt_mon_dev = str(self.settings.get("rt_mon_dev", ""))
+        try:
+            self.rt_pitch = int(self.settings.get("rt_pitch", 0))
+        except Exception:
+            self.rt_pitch = 0
+        try:
+            self.rt_index_rate = float(self.settings.get("rt_index_rate",
+                                                         0.75))
+        except Exception:
+            self.rt_index_rate = 0.75
+        try:
+            self.rt_gate = float(self.settings.get("rt_gate", -50))
+        except Exception:
+            self.rt_gate = -50.0
+        try:
+            self.rt_block = float(self.settings.get("rt_block", 0.25))
+        except Exception:
+            self.rt_block = 0.25
+        if self.rt_block not in (0.15, 0.25, 0.4):
+            self.rt_block = 0.25
+        self.rt_proc = None          # rt_engine のプロセス
+        self.rt_active_model = ""    # エンジン側で実際に読み込み済みのモデル
+        self.rt_pending_model = None  # 切り替えを依頼中のモデル名
+        self.rt_active_mon = ""      # エンジン側の現在のモニター出力先
+        self.rt_pending_mon = None   # 切り替えを依頼中のモニター出力先
+        self.rt_queue = queue.Queue()
+        self.rt_devices = []         # --list-devices の結果
+        self.rt_dev_loaded = False
+        self.rt_stopping_at = None   # 停止指示を出した時刻 (強制終了用)
         self.presets = []
         for ent in self.settings.get("presets", []) or []:
             if isinstance(ent, dict) and ent.get("name") \
@@ -641,6 +696,7 @@ class App(_Base):
         self._setup_dnd()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
+        self.after(350, self._rt_poll)
         # 更新チェックは裏で静かに行う (失敗しても通常起動)
         threading.Thread(target=self._update_check_worker,
                          daemon=True).start()
@@ -782,9 +838,9 @@ class App(_Base):
         self._label(hleft, f"v{APP_VERSION}", 11, "normal", SUB).pack(
             side="left", padx=(10, 0), pady=(18, 0))
         self.setup_btn = ctk.CTkButton(
-            head, text="\u2699 追加セットアップ", width=190, height=38,
+            head, text="\u2699 設定", width=150, height=38,
             corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._open_setup)
+            border_width=2, command=self._open_settings)
         self.setup_btn.pack(side="right", padx=(0, 10), pady=10)
         self.fonts.append((self.setup_btn, 13, "bold"))
         self.play_latest_btn = ctk.CTkButton(
@@ -793,6 +849,12 @@ class App(_Base):
             border_width=2, command=self._play_latest)
         self.play_latest_btn.pack(side="right", padx=(0, 6), pady=10)
         self.fonts.append((self.play_latest_btn, 14, "bold"))
+        self.multi_btn = ctk.CTkButton(
+            head, text="\uFF0B もう1つ起動", width=150, height=38,
+            corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._launch_another)
+        self.multi_btn.pack(side="right", padx=(0, 6), pady=10)
+        self.fonts.append((self.multi_btn, 14, "bold"))
         # グループごとの導入状態ドット。追加セットアップの
         # グループ分けと一致させ (分離 / キャラ歌唱 / RVC)、
         # 判定は _setup_group_state に統一する。色はカードと
@@ -901,8 +963,9 @@ class App(_Base):
         center.pack(side="left", fill="both", expand=True)
 
         # STEP 1: pick a file
-        self._label(center, "1  ファイルを選ぶ", 16, "bold").pack(
-            anchor="w", pady=(0, 4))
+        self.step1_label = self._label(center, "1  ファイルを選ぶ", 16,
+                                       "bold")
+        self.step1_label.pack(anchor="w", pady=(0, 4))
         drop = ctk.CTkFrame(center, fg_color=PANEL2, border_color=ACCENT,
                             border_width=2, corner_radius=16)
         drop.pack(fill="x", pady=(0, 4))
@@ -924,8 +987,8 @@ class App(_Base):
         self.file_label.pack(fill="x", pady=(0, 6))
 
         # STEP 2: settings (custom panel + mode panels side by side)
-        self._label(center, "2  変換の設定", 16, "bold").pack(
-            anchor="w", pady=(2, 4))
+        self.step2_label = self._label(center, "2  変換の設定", 16, "bold")
+        self.step2_label.pack(anchor="w", pady=(2, 4))
         cols = ctk.CTkFrame(center, fg_color=BG)
         cols.pack(fill="both", expand=True)
         col_b = ctk.CTkFrame(cols, fg_color=BG, width=450)
@@ -992,20 +1055,8 @@ class App(_Base):
         self._label(qrow, "高精度は時間がかかります", 12, "normal", SUB).pack(
             anchor="w", pady=(3, 2))
 
-        crow = _row()
-        self._label(crow, "終わったら音で知らせる", 15, "bold").pack(
-            anchor="w", pady=(0, 3))
-        cbtns = ctk.CTkFrame(crow, fg_color=PANEL2)
-        cbtns.pack(fill="x")
-        self.chime_buttons = {}
-        for cv, cl in ((True, "鳴らす"), (False, "鳴らさない")):
-            b = ctk.CTkButton(cbtns, text=cl, width=110, height=36, corner_radius=18,
-                              fg_color="#454545", border_color="#5F5F5F",
-                              border_width=2,
-                              command=lambda v=cv: self._set_chime(v))
-            b.pack(side="left", padx=3)
-            self.chime_buttons[cv] = b
-            self.fonts.append((b, 14, "bold"))
+        # 「終わったら音で知らせる」は v1.6.4 で右上の「⚙ 設定」の
+        # 中へ引っ越した (Suzu の指示)。チップは設定ダイアログ側で作る。
 
         prow = ctk.CTkFrame(self.preset_card, fg_color=PANEL2)
         prow.pack(fill="x", padx=10, pady=(10, 10))
@@ -1337,7 +1388,8 @@ class App(_Base):
                             border_width=2, corner_radius=24)
         # 2026-11-27: 「リアルタイム編集」は Suzu の指示で GUI から削除。
         # パネルは生成するが二度と表示しない (エンジン側は到達不能で残置)。
-        self.rt_panel = prev
+        # v1.6.4: rt_panel の名前は新しいリアルタイム変換パネルが使う。
+        self.sep_preview_panel = prev
         self._label(prev, "リアルタイム編集", 17, "bold").pack(
             anchor="w", padx=14, pady=(12, 2))
         self.rt_desc = self._label(
@@ -1469,6 +1521,588 @@ class App(_Base):
             self.train_panel, "", 11, "normal", SUB, wraplength=400)
         self.train_note.pack(anchor="w", padx=14, pady=(6, 12))
 
+        # --- 右: リアルタイム変換 (v1.6.4、リアルタイム変換モード時) ---
+        self.rt_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
+                                     border_color=BORDER,
+                                     border_width=2, corner_radius=24)
+        self._label(self.rt_panel, "リアルタイム変換", 17,
+                    "bold").pack(anchor="w", padx=14, pady=(12, 2))
+        self._label(
+            self.rt_panel,
+            "マイクの声を、選んだモデルにその場で変換して出力デバイスへ流します。Discordで使うときは、出力に「CABLE Input」を選んで、Discord側のマイクを「CABLE Output」にしてね。",
+            12, "normal", SUB, wraplength=400).pack(
+            anchor="w", padx=14, pady=(0, 6))
+
+        def _rt_row(title):
+            f = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
+            f.pack(fill="x", padx=14, pady=2)
+            self._label(f, title, 13, "bold").pack(anchor="w",
+                                                   pady=(0, 3))
+            return f
+
+        mrow = _rt_row("声のモデル")
+        mline = ctk.CTkFrame(mrow, fg_color=PANEL2)
+        mline.pack(fill="x")
+        _rt_displays = [m["display"] for m in self.rvc_models]
+        self.rt_model_menu = ctk.CTkOptionMenu(
+            mline, values=_rt_displays or ["（モデルがありません）"],
+            width=300, height=36,
+            corner_radius=16, fg_color="#242424", button_color="#454545",
+            command=self._rt_set_model)
+        self.rt_model_menu.pack(side="left")
+        _cur = next((m["display"] for m in self.rvc_models
+                     if m["name"] == self.rt_model), None)
+        if _cur:
+            self.rt_model_menu.set(_cur)
+        self.fonts.append((self.rt_model_menu, 13, "normal"))
+        self.rt_folder_btn = ctk.CTkButton(
+            mline, text="フォルダを開く", width=110, height=36,
+            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._rt_open_model_folder)
+        self.rt_folder_btn.pack(side="left", padx=(8, 0))
+        self.fonts.append((self.rt_folder_btn, 12, "bold"))
+
+        drow = _rt_row("マイク（入力デバイス）")
+        self.rt_in_menu = ctk.CTkOptionMenu(
+            drow, values=["（読み込み中…）"], width=380, height=36,
+            corner_radius=16, fg_color="#242424", button_color="#454545",
+            command=lambda v: self._rt_set_dev("in", v))
+        self.rt_in_menu.pack(fill="x")
+        self.fonts.append((self.rt_in_menu, 12, "normal"))
+        orow = _rt_row("出力デバイス")
+        self.rt_out_menu = ctk.CTkOptionMenu(
+            orow, values=["（読み込み中…）"], width=380, height=36,
+            corner_radius=16, fg_color="#242424", button_color="#454545",
+            command=lambda v: self._rt_set_dev("out", v))
+        self.rt_out_menu.pack(fill="x")
+        self.fonts.append((self.rt_out_menu, 12, "normal"))
+        monrow = _rt_row("モニター（自分の耳で聞く出力・任意）")
+        mrow2 = ctk.CTkFrame(monrow, fg_color=PANEL2)
+        mrow2.pack(fill="x")
+        self.rt_mon_menu = ctk.CTkOptionMenu(
+            mrow2, values=["なし"], width=270, height=36,
+            corner_radius=16, fg_color="#242424", button_color="#454545",
+            command=lambda v: self._rt_set_dev("mon", v))
+        self.rt_mon_menu.pack(side="left")
+        self.fonts.append((self.rt_mon_menu, 12, "normal"))
+        self.rt_dev_btn = ctk.CTkButton(
+            mrow2, text="デバイス更新", width=110, height=36,
+            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._rt_refresh_devices)
+        self.rt_dev_btn.pack(side="left", padx=(8, 0))
+        self.fonts.append((self.rt_dev_btn, 12, "bold"))
+
+        def _rt_slider(title, from_, to, steps, val, cmd, fmt):
+            f = _rt_row(title)
+            line = ctk.CTkFrame(f, fg_color=PANEL2)
+            line.pack(fill="x")
+            s = ctk.CTkSlider(line, from_=from_, to=to,
+                              number_of_steps=steps, width=280,
+                              progress_color=ACCENT, button_color=ACCENT,
+                              command=cmd)
+            s.set(val)
+            s.pack(side="left")
+            lab = self._label(line, fmt(val), 13, "bold")
+            lab.pack(side="left", padx=(10, 0))
+            return s, lab
+
+        self.rt_pitch_slider, self.rt_pitch_label = _rt_slider(
+            "ピッチ（声の高さ）", -12, 12, 24, self.rt_pitch,
+            self._rt_set_pitch, lambda v: f"{int(round(v)):+d}")
+        self.rt_index_slider, self.rt_index_label = _rt_slider(
+            "Index率（モデルの声の濃さ）", 0, 1, 20, self.rt_index_rate,
+            self._rt_set_index_rate, lambda v: f"{float(v):.2f}")
+        self.rt_gate_slider, self.rt_gate_label = _rt_slider(
+            "ノイズゲート（小さい音を変換しない）", -60, -20, 40,
+            self.rt_gate, self._rt_set_gate,
+            lambda v: f"{int(round(v))} dB")
+
+        brow = _rt_row("ブロック長（小さいほど遅延が小さい）")
+        bbtns = ctk.CTkFrame(brow, fg_color=PANEL2)
+        bbtns.pack(fill="x")
+        self.rt_block_buttons = {}
+        for bv, bl in ((0.15, "速い"), (0.25, "標準"), (0.4, "安定")):
+            b = ctk.CTkButton(bbtns, text=bl, width=110, height=36,
+                              corner_radius=18, fg_color="#454545",
+                              border_color="#5F5F5F", border_width=2,
+                              command=lambda v=bv: self._rt_set_block(v))
+            b.pack(side="left", padx=3)
+            self.rt_block_buttons[bv] = b
+            self.fonts.append((b, 14, "bold"))
+        self._rt_set_block(self.rt_block)
+
+        self.rt_status_label = self._label(
+            self.rt_panel, "待機中", 13, "bold", SUB, wraplength=400)
+        self.rt_status_label.pack(anchor="w", padx=14, pady=(8, 2))
+        self.rt_note = self._label(
+            self.rt_panel, "", 11, "normal", SUB, wraplength=400)
+        self.rt_note.pack(anchor="w", padx=14, pady=(0, 12))
+
+    # ---------- リアルタイム変換 (v1.6.4) ----------
+    def _sub_env(self):
+        """エンジン系サブプロセス用の環境変数 (_run_engine と同じ)。"""
+        env = dict(os.environ)
+        pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.path.join(BASE, "vc_shim") + \
+            (os.pathsep + pp if pp else "")
+        return env
+
+    @staticmethod
+    def _rt_dev_display(d):
+        return f"{d['name']} [{d['hostapi']}]"
+
+    def _rt_refresh_devices(self):
+        if getattr(self, "_rt_dev_loading", False):
+            return
+        self._rt_dev_loading = True
+        try:
+            self.rt_in_menu.configure(values=["（読み込み中…）"])
+            self.rt_out_menu.configure(values=["（読み込み中…）"])
+        except Exception:
+            pass
+
+        def work():
+            try:
+                r = subprocess.run(
+                    [RVC_VENV_PY, RT_ENGINE, "--list-devices"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                    env=self._sub_env(),
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=60)
+                for line in (r.stdout or "").splitlines():
+                    if line.startswith("RT_DEVICES "):
+                        self.rt_queue.put(
+                            ("devices", json.loads(line[len("RT_DEVICES "):])))
+                        return
+                    if line.startswith("RT_ERROR "):
+                        self.rt_queue.put(
+                            ("devices_error", line[len("RT_ERROR "):]))
+                        return
+                self.rt_queue.put(
+                    ("devices_error", "デバイス一覧を取得できませんでした"))
+            except Exception as e:
+                self.rt_queue.put(
+                    ("devices_error", f"デバイス一覧の取得に失敗しました: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _rt_apply_devices(self, data):
+        self._rt_dev_loading = False
+        self.rt_devices = data.get("devices", [])
+        self.rt_dev_loaded = True
+        self.rt_dev_map = {}
+        ins, outs = [], []
+        for d in self.rt_devices:
+            disp = self._rt_dev_display(d)
+            self.rt_dev_map[disp] = d["index"]
+            if d["max_in"] > 0:
+                ins.append(disp)
+            if d["max_out"] > 0:
+                outs.append(disp)
+        if not ins:
+            ins = ["（入力デバイスがありません）"]
+        if not outs:
+            outs = ["（出力デバイスがありません）"]
+        self.rt_in_menu.configure(values=ins)
+        self.rt_out_menu.configure(values=outs)
+        self.rt_mon_menu.configure(values=["なし"] + outs)
+
+        def pick(saved, choices, prefer=None, default_idx=None):
+            if saved in choices:
+                return saved
+            if prefer:
+                cand = [c for c in choices if prefer in c]
+                if cand:
+                    wasapi = [c for c in cand if "WASAPI" in c]
+                    return (wasapi or cand)[0]
+            if default_idx is not None:
+                for c in choices:
+                    if self.rt_dev_map.get(c) == default_idx:
+                        return c
+            wasapi = [c for c in choices if "WASAPI" in c]
+            return (wasapi or choices)[0]
+
+        self.rt_in_menu.set(pick(self.rt_in_dev, ins,
+                                 default_idx=data.get("default_in")))
+        self._rt_set_dev("in", self.rt_in_menu.get())
+        self.rt_out_menu.set(pick(self.rt_out_dev, outs,
+                                  prefer="CABLE Input",
+                                  default_idx=data.get("default_out")))
+        self._rt_set_dev("out", self.rt_out_menu.get())
+        mon = self.rt_mon_dev if self.rt_mon_dev in outs else "なし"
+        self.rt_mon_menu.set(mon)
+        self._rt_set_dev("mon", mon)
+
+    def _rt_set_model(self, display):
+        for m in self.rvc_models:
+            if m["display"] == display:
+                self.rt_model = m["name"]
+                self.settings["rt_model"] = self.rt_model
+                save_settings(self.settings)
+                break
+        # 変換中ならエンジンへ切り替えを依頼する (デバイスは変えられない)
+        if self.rt_proc and self.rt_model != self.rt_active_model:
+            pth, index = self._rt_model_files(self.rt_model)
+            if not pth:
+                self.rt_status_label.configure(
+                    text="モデルのファイルが見つかりません")
+                self._rt_revert_model_menu()
+                return
+            self.rt_pending_model = self.rt_model
+            self._rt_send(f"model={pth}|{index or ''}")
+            self.rt_status_label.configure(
+                text=f"モデル「{self.rt_model}」に切り替え中…"
+                     "（数秒かかります）")
+
+    def _rt_revert_model_menu(self):
+        """切り替え失敗時などにメニュー表示を読み込み済みモデルへ戻す。"""
+        if not self.rt_active_model:
+            return
+        self.rt_model = self.rt_active_model
+        self.settings["rt_model"] = self.rt_model
+        save_settings(self.settings)
+        disp = next((m["display"] for m in self.rvc_models
+                     if m["name"] == self.rt_active_model), None)
+        if disp:
+            try:
+                self.rt_model_menu.set(disp)
+            except Exception:
+                pass
+
+    def _rt_set_dev(self, kind, display):
+        key = {"in": "rt_in_dev", "out": "rt_out_dev",
+               "mon": "rt_mon_dev"}[kind]
+        val = "" if display == "なし" else display
+        setattr(self, key, val)
+        self.settings[key] = val
+        save_settings(self.settings)
+        # モニターは変換中でも切り替えられる (マイク/出力は開始時のみ)
+        if kind == "mon" and self.rt_proc:
+            idx = self.rt_dev_map.get(val) if val else None
+            self.rt_pending_mon = val
+            self._rt_send(f"monitor={idx if idx is not None else -1}")
+            self.rt_status_label.configure(text="モニターを切り替え中…")
+
+    def _rt_revert_mon_menu(self):
+        """モニター切り替え失敗時に表示を現在の出力先へ戻す。"""
+        self.rt_mon_dev = self.rt_active_mon
+        self.settings["rt_mon_dev"] = self.rt_mon_dev
+        save_settings(self.settings)
+        try:
+            self.rt_mon_menu.set(self.rt_active_mon or "なし")
+        except Exception:
+            pass
+
+    def _rt_open_model_folder(self):
+        target = os.path.join(RVC_MODELS_DIR, self.rt_model) \
+            if self.rt_model else RVC_MODELS_DIR
+        if not os.path.isdir(target):
+            target = RVC_MODELS_DIR
+        os.makedirs(target, exist_ok=True)
+        os.startfile(target)
+
+    def _rt_send(self, s):
+        proc = self.rt_proc
+        if proc and proc.stdin:
+            try:
+                proc.stdin.write(s + "\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+
+    def _rt_set_pitch(self, v):
+        self.rt_pitch = int(round(float(v)))
+        try:
+            self.rt_pitch_label.configure(text=f"{self.rt_pitch:+d}")
+        except Exception:
+            pass
+        self.settings["rt_pitch"] = self.rt_pitch
+        save_settings(self.settings)
+        self._rt_send(f"pitch={self.rt_pitch}")
+
+    def _rt_set_index_rate(self, v):
+        self.rt_index_rate = round(float(v), 2)
+        try:
+            self.rt_index_label.configure(
+                text=f"{self.rt_index_rate:.2f}")
+        except Exception:
+            pass
+        self.settings["rt_index_rate"] = self.rt_index_rate
+        save_settings(self.settings)
+        self._rt_send(f"index_rate={self.rt_index_rate}")
+
+    def _rt_set_gate(self, v):
+        self.rt_gate = float(int(round(float(v))))
+        try:
+            self.rt_gate_label.configure(text=f"{int(self.rt_gate)} dB")
+        except Exception:
+            pass
+        self.settings["rt_gate"] = self.rt_gate
+        save_settings(self.settings)
+        self._rt_send(f"gate={self.rt_gate}")
+
+    def _rt_set_block(self, v):
+        self.rt_block = float(v)
+        self.settings["rt_block"] = self.rt_block
+        save_settings(self.settings)
+        for bv, b in getattr(self, "rt_block_buttons", {}).items():
+            self._chip(b, bv == self.rt_block)
+
+    def _rt_model_files(self, name=None):
+        """指定モデル (省略時は選択中) の (pth, index) を返す。
+        無ければ (None, None)。"""
+        name = name if name is not None else self.rt_model
+        d = os.path.join(RVC_MODELS_DIR, name or "")
+        if not name or not os.path.isdir(d):
+            return None, None
+        files = os.listdir(d)
+        pths = sorted(f for f in files if f.lower().endswith(".pth"))
+        if not pths:
+            return None, None
+        idxs = sorted(f for f in files if f.lower().endswith(".index"))
+        return (os.path.join(d, pths[0]),
+                os.path.join(d, idxs[0]) if idxs else "")
+
+    def _rt_start(self):
+        if self.rt_proc or self.proc:
+            return
+        if not self._train_env_available():
+            messagebox.showinfo(
+                "VOXFORGE",
+                "RVC の実行環境が見つかりません（この PC では使えません）")
+            return
+        if not self.rvc_models:
+            messagebox.showinfo(
+                "VOXFORGE",
+                "学習モデルがまだ入っていません。rvc_models フォルダに"
+                "学習モデルを置くと使えます")
+            return
+        pth, index = self._rt_model_files()
+        if not pth:
+            messagebox.showinfo("VOXFORGE",
+                                "モデルのファイルが見つかりません")
+            return
+        if not self.rt_dev_loaded:
+            messagebox.showinfo("VOXFORGE",
+                                "デバイスを読み込み中です。少し待ってね")
+            self._rt_refresh_devices()
+            return
+        in_idx = self.rt_dev_map.get(self.rt_in_dev)
+        out_idx = self.rt_dev_map.get(self.rt_out_dev)
+        if in_idx is None or out_idx is None:
+            messagebox.showinfo("VOXFORGE",
+                                "入力と出力のデバイスを選んでね")
+            return
+        cmd = [RVC_VENV_PY, RT_ENGINE, "--pth", pth,
+               "--pitch", str(self.rt_pitch),
+               "--index-rate", str(self.rt_index_rate),
+               "--protect", "0.5",
+               "--gate", str(self.rt_gate),
+               "--block", str(self.rt_block),
+               "--input-device", str(in_idx),
+               "--output-device", str(out_idx)]
+        if index:
+            cmd += ["--index", index]
+        mon_idx = self.rt_dev_map.get(self.rt_mon_dev) \
+            if self.rt_mon_dev else None
+        if mon_idx is not None:
+            cmd += ["--monitor-device", str(mon_idx)]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                errors="replace", env=self._sub_env(),
+                creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception as e:
+            messagebox.showerror(
+                "VOXFORGE", _wrap_error(f"起動に失敗しました: {e}"))
+            return
+        self.rt_proc = proc
+        self.rt_stopping_at = None
+        self.rt_active_model = self.rt_model
+        self.rt_pending_model = None
+        self.rt_active_mon = self.rt_mon_dev
+        self.rt_pending_mon = None
+        threading.Thread(target=self._rt_reader, args=(proc,),
+                         daemon=True).start()
+        self.rt_status_label.configure(
+            text="起動中…（モデルの読み込みに少し時間がかかります）")
+        self.status_label.configure(text="リアルタイム変換を起動中…")
+        self.start_btn.configure(text="変換を停止", state="normal")
+        # モデルとモニターのメニューは変換中も有効 (切り替えられる)。
+        for w in (self.rt_in_menu, self.rt_out_menu, self.rt_dev_btn):
+            try:
+                w.configure(state="disabled")
+            except Exception:
+                pass
+
+    def _rt_reader(self, proc):
+        try:
+            for line in proc.stdout:
+                self.rt_queue.put(("line", line.rstrip("\n")))
+        except Exception:
+            pass
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        self.rt_queue.put(("exit", None))
+
+    def _rt_stop(self):
+        if not self.rt_proc:
+            return
+        self.rt_stopping_at = time.time()
+        self._rt_send("stop")
+        self.rt_status_label.configure(text="停止しています…")
+
+    def _rt_cleanup_ui(self):
+        self.rt_proc = None
+        self.rt_active_model = ""
+        self.rt_pending_model = None
+        self.rt_active_mon = ""
+        self.rt_pending_mon = None
+        self.rt_stopping_at = None
+        try:
+            self.rt_status_label.configure(text="待機中")
+            self.status_label.configure(text="待機中")
+            if self.mode == "realtime":
+                self.start_btn.configure(text="変換開始", state="normal")
+            for w in (self.rt_model_menu, self.rt_in_menu,
+                      self.rt_out_menu, self.rt_mon_menu, self.rt_dev_btn):
+                w.configure(state="normal")
+        except Exception:
+            pass
+
+    def _rt_poll(self):
+        try:
+            while True:
+                kind, payload = self.rt_queue.get_nowait()
+                if kind == "devices":
+                    self._rt_apply_devices(payload)
+                elif kind == "devices_error":
+                    self._rt_dev_loading = False
+                    try:
+                        self.rt_note.configure(text=payload)
+                    except Exception:
+                        pass
+                elif kind == "line":
+                    line = payload
+                    if line.startswith("RT_READY"):
+                        self.rt_status_label.configure(
+                            text="変換中（マイクの声が変換されています）")
+                        self.status_label.configure(
+                            text="リアルタイム変換中")
+                    elif line.startswith("RT_MONITOR_ERROR"):
+                        self.rt_pending_mon = None
+                        self._rt_revert_mon_menu()
+                        self.rt_status_label.configure(
+                            text="モニターの切り替えに失敗しました")
+                    elif line.startswith("RT_MONITOR"):
+                        if self.rt_pending_mon is not None:
+                            self.rt_active_mon = self.rt_pending_mon
+                            self.rt_pending_mon = None
+                        self.rt_status_label.configure(text="変換中")
+                    elif line.startswith("RT_MODEL_ERROR"):
+                        self.rt_pending_model = None
+                        self._rt_revert_model_menu()
+                        self.rt_status_label.configure(
+                            text="モデルの切り替えに失敗しました"
+                                 "（前のモデルのまま変換中）")
+                    elif line.startswith("RT_LOADING"):
+                        name = line[len("RT_LOADING "):]
+                        self.rt_status_label.configure(
+                            text=f"モデル「{name}」を読み込み中…")
+                    elif line.startswith("RT_MODEL"):
+                        name = line[len("RT_MODEL "):]
+                        self.rt_active_model = name
+                        self.rt_pending_model = None
+                        self.rt_status_label.configure(
+                            text=f"変換中（モデル: {name}）")
+                    elif line.startswith("RT_STAT"):
+                        ms = ""
+                        for part in line.split():
+                            if part.startswith("infer_ms="):
+                                ms = part.split("=", 1)[1]
+                        if ms:
+                            self.rt_status_label.configure(
+                                text=f"変換中（推論 {ms} ms / "
+                                     f"{int(self.rt_block * 1000)} ms）")
+                    elif line.startswith("RT_ERROR"):
+                        if self.rt_proc:
+                            messagebox.showerror(
+                                "VOXFORGE",
+                                _wrap_error(line[len("RT_ERROR "):]))
+                elif kind == "exit":
+                    if self.rt_proc is not None:
+                        self._rt_cleanup_ui()
+        except queue.Empty:
+            pass
+        # 停止が効かないときの保険 (2秒で terminate)
+        if self.rt_proc is not None and self.rt_stopping_at \
+                and time.time() - self.rt_stopping_at > 2:
+            try:
+                self.rt_proc.terminate()
+            except Exception:
+                pass
+            self.rt_stopping_at = None
+        self.after(350, self._rt_poll)
+
+    # ---------- 設定ダイアログ (v1.6.4) ----------
+    def _open_settings(self):
+        """右上の「⚙ 設定」。通知設定と追加セットアップの入口を置く。"""
+        dlg = getattr(self, "_settings_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.lift()
+                    dlg.focus_force()
+                    return
+            except Exception:
+                pass
+            self._settings_dlg = None
+        dlg = ctk.CTkToplevel(self)
+        self._settings_dlg = dlg
+        dlg.title("設定")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._label(dlg, "⚙ 設定", 17, "bold").pack(
+            anchor="w", padx=18, pady=(14, 2))
+        self._label(dlg, "通知", 15, "bold").pack(
+            anchor="w", padx=18, pady=(10, 2))
+        self._label(dlg, "終わったら音で知らせる", 13, "normal",
+                    SUB).pack(anchor="w", padx=18, pady=(0, 4))
+        cbtns = ctk.CTkFrame(dlg, fg_color=BG)
+        cbtns.pack(anchor="w", padx=18, pady=(0, 6))
+        self.chime_buttons = {}
+        for cv, cl in ((True, "鳴らす"), (False, "鳴らさない")):
+            b = ctk.CTkButton(cbtns, text=cl, width=110, height=36,
+                              corner_radius=18, fg_color="#454545",
+                              border_color="#5F5F5F", border_width=2,
+                              command=lambda v=cv: self._set_chime(v))
+            b.pack(side="left", padx=3)
+            self.chime_buttons[cv] = b
+            self.fonts.append((b, 14, "bold"))
+        self._set_chime(self.chime)
+        self._label(dlg, "追加セットアップ", 15, "bold").pack(
+            anchor="w", padx=18, pady=(12, 2))
+        self._label(
+            dlg,
+            "あとから機能を追加したり、壊れた部品を直したりできます。",
+            13, "normal", SUB, wraplength=440).pack(
+            anchor="w", padx=18, pady=(0, 4))
+        sbtn = ctk.CTkButton(
+            dlg, text="追加セットアップを開く", width=220, height=40,
+            corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._open_setup)
+        sbtn.pack(anchor="w", padx=18, pady=(0, 6))
+        self.fonts.append((sbtn, 14, "bold"))
+        cbtn = ctk.CTkButton(
+            dlg, text="閉じる", width=120, height=38, corner_radius=18,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+            command=dlg.destroy)
+        cbtn.pack(anchor="w", padx=18, pady=(8, 16))
+        self.fonts.append((cbtn, 14, "bold"))
+
     # ---------- 状態の反映 ----------
     def _apply_text_size(self):
         # 文字サイズは通常 (1.0倍) 固定 (v1.3.0 で切替を廃止した)。
@@ -1488,6 +2122,8 @@ class App(_Base):
     def _set_mode(self, key):
         if key not in [m[0] for m in MODES]:
             return  # 廃止したモードは選べない (プリセット経由でも落とさない)
+        if key != "realtime" and self.rt_proc:
+            self._rt_stop()  # モードを離れたらリアルタイム変換も止める
         self.mode = key
         self.settings["mode"] = key
         save_settings(self.settings)
@@ -1518,15 +2154,39 @@ class App(_Base):
             self.vc_row.pack_forget()
             self.vc_note_panel.pack_forget()
         self._set_vc_source(self.vc_source)
-        self.rt_panel.pack_forget()  # リアルタイム編集は削除済み
+        self.sep_preview_panel.pack_forget()  # リアルタイム編集は削除済み
+        self.rt_panel.pack_forget()
+        if self.mode == "realtime":
+            self.rt_panel.pack(fill="x", pady=(0, 12))
+            if not self.rt_dev_loaded:
+                self._rt_refresh_devices()
         if self.mode == "train":
             self.train_panel.pack(fill="x", pady=(0, 12))
             self.fmt_note.configure(text="学習では保存形式は使いません")
         else:
             self.train_panel.pack_forget()
+        # カスタム設定は学習・リアルタイム変換では使わないので隠す
+        if self.mode in ("train", "realtime"):
+            self.custom_panel.pack_forget()
+        else:
+            self.custom_panel.pack(fill="x")
+        # リアルタイム変換ではファイル選択 (STEP 1) を隠す
+        if self.mode == "realtime":
+            self.step1_label.configure(
+                text="1  リアルタイム変換（ファイルは不要です）")
+            self.drop_frame.pack_forget()
+            self.file_label.pack_forget()
+        else:
+            self.step1_label.configure(text="1  ファイルを選ぶ")
+            self.drop_frame.pack(fill="x", pady=(0, 4),
+                                 before=self.step2_label)
+            self.file_label.pack(fill="x", pady=(0, 6),
+                                 before=self.step2_label)
         try:
             self.start_btn.configure(
                 text="学習スタート" if self.mode == "train"
+                else "変換を停止" if self.rt_proc
+                else "変換開始" if self.mode == "realtime"
                 else "変換スタート")
         except Exception:
             pass
@@ -1781,7 +2441,7 @@ class App(_Base):
             elif not os.path.exists(RVC_VENV_PY):
                 if setup_available():
                     note.configure(
-                        text="RVC の実行環境がまだ入っていません。左側の「⚙ 追加セットアップ」から入れられます")
+                        text="RVC の実行環境がまだ入っていません。右上の「⚙ 設定」→「追加セットアップ」から入れられます")
                 else:
                     note.configure(
                         text="RVC の実行環境が見つかりません（この PC では使えません）")
@@ -1858,7 +2518,7 @@ class App(_Base):
             messagebox.showinfo(
                 "VOXFORGE",
                 "RVC の実行環境がまだ入っていません。\n"
-                "左側の「⚙ 追加セットアップ」から RVC を入れると使えます")
+                "右上の「⚙ 設定」→「追加セットアップ」から RVC を入れると使えます")
             return True
         messagebox.showinfo(
             "VOXFORGE",
@@ -1871,7 +2531,10 @@ class App(_Base):
         self.settings["chime"] = self.chime
         save_settings(self.settings)
         for cv, b in getattr(self, "chime_buttons", {}).items():
-            self._chip(b, cv == self.chime)
+            try:
+                self._chip(b, cv == self.chime)
+            except Exception:
+                pass  # 設定ダイアログを閉じた後の死んだチップは無視
 
     # ---------- モデル学習モード ----------
     def _train_env_available(self):
@@ -2384,6 +3047,11 @@ class App(_Base):
             self.status_label.configure(text="声を試聴中")
 
     def _on_close(self):
+        if self.rt_proc:
+            try:
+                self.rt_proc.terminate()
+            except Exception:
+                pass
         self._stop_sound()
         self.destroy()
 
@@ -2402,7 +3070,7 @@ class App(_Base):
             except Exception:
                 pass
             self._setup_dlg = None
-        if self.proc and not self.setup_running:
+        if (self.proc or self.rt_proc) and not self.setup_running:
             messagebox.showinfo("VOXFORGE",
                                 "変換中は追加セットアップを開けません")
             return
@@ -2808,6 +3476,12 @@ class App(_Base):
         return ["--key", str(self.key_shift)]
 
     def _start(self):
+        if self.mode == "realtime":
+            if self.rt_proc:
+                self._rt_stop()
+            else:
+                self._rt_start()
+            return
         if self.proc:
             return
         if not self.input_path:
@@ -3654,7 +4328,8 @@ class App(_Base):
                                                 padx=(6, 0))
                         except Exception:
                             pass
-                    messagebox.showerror("VOXFORGE", line[6:])
+                    messagebox.showerror("VOXFORGE",
+                                         _wrap_error(line[6:]))
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
@@ -3675,27 +4350,44 @@ class App(_Base):
         os.makedirs(OUTDIR, exist_ok=True)
         os.startfile(OUTDIR)
 
+    def _launch_another(self):
+        """もう1つ VOXFORGE を起動する (--multi で多重起動チェックを
+        回避)。同じ入力ファイルを両方の窓で同時に処理すると作業
+        フォルダがぶつかるので、別々のファイルで使う想定。"""
+        try:
+            if getattr(sys, "frozen", False):
+                args = [sys.executable, "--multi"]
+            else:
+                args = [sys.executable, os.path.abspath(__file__),
+                        "--multi"]
+            subprocess.Popen(args, close_fds=True)
+        except Exception as e:
+            messagebox.showerror(
+                "VOXFORGE", f"もう1つの起動に失敗しました: {e}")
+
 
 if __name__ == "__main__":
     # Single instance: a named mutex is held for the process lifetime.
     # The OS releases it automatically even after a crash, so a stale
     # lock can never block startup. A second launch just brings the
-    # existing window to the front and exits.
+    # existing window to the front and exits. Launches with --multi
+    # (the header's "もう1つ起動" button) skip this check on purpose.
     _single_mutex = None
-    try:
-        import ctypes
-        _single_mutex = ctypes.windll.kernel32.CreateMutexW(
-            None, False, "VOXFORGE_SingleInstance_v1")
-        if ctypes.windll.kernel32.GetLastError() == 183:
-            try:
-                _hwnd = ctypes.windll.user32.FindWindowW(
-                    None, f"VOXFORGE v{APP_VERSION}")
-                if _hwnd:
-                    ctypes.windll.user32.ShowWindow(_hwnd, 9)
-                    ctypes.windll.user32.SetForegroundWindow(_hwnd)
-            except Exception:
-                pass
-            sys.exit(0)
-    except Exception:
-        pass
+    if "--multi" not in sys.argv:
+        try:
+            import ctypes
+            _single_mutex = ctypes.windll.kernel32.CreateMutexW(
+                None, False, "VOXFORGE_SingleInstance_v1")
+            if ctypes.windll.kernel32.GetLastError() == 183:
+                try:
+                    _hwnd = ctypes.windll.user32.FindWindowW(
+                        None, f"VOXFORGE v{APP_VERSION}")
+                    if _hwnd:
+                        ctypes.windll.user32.ShowWindow(_hwnd, 9)
+                        ctypes.windll.user32.SetForegroundWindow(_hwnd)
+                except Exception:
+                    pass
+                sys.exit(0)
+        except Exception:
+            pass
     App().mainloop()

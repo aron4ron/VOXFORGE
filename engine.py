@@ -1122,19 +1122,37 @@ def _clean_dataset_audio(src_wav, dst_wav):
     return total
 
 
+# Applio の core.py は段階が失敗しても終了コード 0 で終わり、失敗を
+# 標準出力の文字列で返すだけのことがある。終了コードだけでは検知できない
+# ため、各段階の出力にこれらの文字列があれば失敗として扱う。
+_APPLIO_FAIL_MARKERS = (
+    "Preprocessing failed for model",
+    "Feature extraction failed for model",
+    "Training failed for model",
+    "Index generation failed for model",
+    "ERROR: Feature extraction failed",
+)
+
+
 def _run_applio_stage(py, argv, log_path, status_text,
                       p_start, p_end, epoch_total=None):
     """Applio の core.py サブコマンドを1つ実行する (cwd=Applio)。
     epoch_total があれば学習ログの epoch=N を拾って進捗を出す。
-    失敗したらログ末尾つきで RuntimeError。"""
+    失敗したらログ末尾つきで RuntimeError。
+    ログは追記式: 段階ごとの失敗が後の段階に上書きされて消えないように。
+    Applio は失敗しても終了コード 0 のことがあるため、出力文字列でも判定する。"""
     status(status_text)
     progress(p_start)
-    with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+    with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+        lf.write("\n===== STAGE: " + " ".join(str(a) for a in argv[1:3])
+                 + " =====\n")
+        lf.flush()
+        base = os.path.getsize(log_path)
         proc = subprocess.Popen(
             [py] + argv, cwd=RVC_APPLIO_DIR, stdout=lf,
             stderr=subprocess.STDOUT, env=child_env(),
             creationflags=subprocess.CREATE_NO_WINDOW)
-        seen = 0
+        seen = base
         while proc.poll() is None:
             time.sleep(3)
             if epoch_total:
@@ -1151,14 +1169,17 @@ def _run_applio_stage(py, argv, log_path, status_text,
                         progress(p_start + (p_end - p_start) * frac)
                 except Exception:
                     pass
+    chunk_text = ""
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            f.seek(base)
+            chunk_text = f.read()
+    except Exception:
+        pass
     if proc.returncode != 0:
-        tail = ""
-        try:
-            tail = open(log_path, encoding="utf-8",
-                        errors="replace").read()[-400:]
-        except Exception:
-            pass
-        raise RuntimeError("学習に失敗しました: " + tail)
+        raise RuntimeError("学習に失敗しました: " + chunk_text[-400:])
+    if any(m in chunk_text for m in _APPLIO_FAIL_MARKERS):
+        raise RuntimeError("学習に失敗しました: " + chunk_text[-400:])
     progress(p_end)
 
 
@@ -1223,12 +1244,25 @@ def do_train_rvc(args):
            f"声の部分 {kept_sec / 60:.1f}分）")
     progress(5)
     log_path = os.path.join(workdir, "train_log.txt")
+    # ログは実行ごとに作り直す (段階内は _run_applio_stage が追記していく)
+    try:
+        open(log_path, "w", encoding="utf-8").close()
+    except Exception:
+        pass
     # 2) 前処理 (Applio が素材を学習用に切り分ける)
     _run_applio_stage(
         py, ["core.py", "preprocess", "--model-name", name,
              "--dataset-path", dataset_dir, "--sample-rate", "40000",
              "--cpu-cores", "4"],
         log_path, "素材を学習用に切り分けています…", 5, 10)
+    sliced_dir = os.path.join(logs_dir, "sliced_audios")
+    n_sliced = 0
+    if os.path.isdir(sliced_dir):
+        n_sliced = len([f for f in os.listdir(sliced_dir)
+                        if f.lower().endswith(".wav")])
+    if n_sliced == 0:
+        raise RuntimeError(
+            "学習に失敗しました: 素材の切り分け結果がありませんでした")
     # 3) 特徴抽出 (F0 と埋め込み)
     _run_applio_stage(
         py, ["core.py", "extract", "--model-name", name,
@@ -1236,6 +1270,17 @@ def do_train_rvc(args):
              "--sample-rate", "40000",
              "--embedder-model", "contentvec"],
         log_path, "声の特徴を抽出しています…", 10, 20)
+    if not (os.path.exists(os.path.join(logs_dir, "config.json"))
+            and os.path.exists(os.path.join(logs_dir, "filelist.txt"))):
+        tail = ""
+        try:
+            tail = open(log_path, encoding="utf-8",
+                        errors="replace").read()[-400:]
+        except Exception:
+            pass
+        raise RuntimeError(
+            "学習に失敗しました: 特徴抽出が完了しませんでした"
+            "（config.json / filelist.txt が作られませんでした）: " + tail)
     # 4) 学習本体
     _run_applio_stage(
         py, ["core.py", "train", "--model-name", name,
@@ -1255,7 +1300,14 @@ def do_train_rvc(args):
             pths.append((int(m.group(1)), os.path.join(logs_dir, f)))
     idxs = sorted(f for f in files if f.lower().endswith(".index"))
     if not pths or not idxs:
-        raise RuntimeError("学習結果のファイルが見つかりませんでした")
+        tail = ""
+        try:
+            tail = open(log_path, encoding="utf-8",
+                        errors="replace").read()[-400:]
+        except Exception:
+            pass
+        raise RuntimeError(
+            "学習結果のファイルが見つかりませんでした: " + tail)
     pths.sort()
     src_pth = pths[-1][1]
     src_idx = os.path.join(logs_dir, idxs[0])
