@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -323,6 +323,7 @@ SETUP_STEP_LABELS = {
     "applio": "RVC（Applio）のダウンロード",
     "rvc_venv": "RVC の変換部品の構築",
     "rvc_models_dl": "RVC ベースモデルのダウンロード",
+    "vbcable": "仮想オーディオケーブル（VB-CABLE）の導入",
 }
 
 # 表示用の容量はインストーラーの表記 (9.9 GB / +0.8 GB / +5.5 GB) に合わせる
@@ -336,6 +337,11 @@ SETUP_GROUPS = [
      "size": "約 5.5 GB",
      "desc": "自分で学習させた声のモデルで歌わせたり、声のモデルを作ったりする機能です",
      "steps": ["applio", "rvc_venv", "rvc_models_dl"]},
+    {"key": "vbcable", "title": "仮想オーディオケーブル（VB-CABLE）",
+     "size": "約 2 MB",
+     "desc": "変換した声を Discord などの通話アプリに送れるようになります"
+             "（リアルタイム変換をボイスチェンジャーとして使う場合に必要です）",
+     "steps": ["vbcable"]},
 ]
 
 
@@ -389,6 +395,19 @@ def _setup_step_done(step):
         return os.path.exists(os.path.join(
             root, "rvc", "Applio", "rvc", "models", "predictors",
             "rmvpe.pt"))
+    if step == "vbcable":
+        # 仮想ケーブルのデバイス (CABLE Input / Output) が
+        # OS に見えているかで判定する
+        try:
+            out = subprocess.run(
+                [VENV_PY, "-c",
+                 "import sounddevice as sd;"
+                 "print(any('CABLE' in d['name']"
+                 " for d in sd.query_devices()))"],
+                capture_output=True, text=True, timeout=15)
+            return "True" in (out.stdout or "")
+        except Exception:
+            return False
     return False
 
 
@@ -2536,6 +2555,10 @@ class App(_Base):
             command=lambda v: self._rt_set_dev("out", v))
         self.rt_out_menu.pack(side="left", fill="x", expand=True)
         self.fonts.append((self.rt_out_menu, 11, "normal"))
+        self.rt_cable_hint = self._label(
+            P, "", 10, "normal", STATUS_RED, anchor="w",
+            justify="left", wraplength=440)
+        self.rt_cable_hint.pack(fill="x", padx=(128, 10), pady=(0, 2))
         hair()
         f = row("モニター出力")
         self.rt_mon_menu = ctk.CTkOptionMenu(
@@ -2742,6 +2765,14 @@ class App(_Base):
             outs = ["（出力デバイスがありません）"]
         self.rt_in_menu.configure(values=ins)
         self.rt_out_menu.configure(values=outs)
+        try:
+            self.rt_cable_hint.configure(
+                text="" if any("CABLE" in o for o in outs) else
+                "※ 通話アプリ (Discord等) で使うには仮想ケーブル "
+                "(VB-CABLE) が必要です。"
+                "「設定」の追加セットアップから入れられます")
+        except Exception:
+            pass
         self.rt_mon_menu.configure(values=["なし"] + outs)
         try:
             self.rec_in_menu.configure(values=ins)
@@ -6110,7 +6141,7 @@ class App(_Base):
                 pass
             cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
                    "-WindowStyle", "Hidden", "-File", SETUP_SCRIPT,
-                   "-Root", SETUP_ROOT, "-Components", "engine,seedvc,rvc",
+                   "-Root", SETUP_ROOT, "-Components", "engine,seedvc,rvc,vbcable",
                    "-Step", step, "-NoPause"]
             try:
                 rc = subprocess.run(
