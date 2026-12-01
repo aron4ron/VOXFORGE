@@ -351,6 +351,10 @@ CHANGELOG = [
         "エラーが出たときに、その場でレポートを送るボタンを表示するようにしました",
         "レポート・要望の入力欄を広くしました（5行くらい）",
         "入力ダイアログも半透明にして、ドラッグで動かせるようにしました",
+        "「最前面に表示」のときも、ダイアログが裏に隠れないようにしました",
+        "更新通知などのダイアログも、MODメニュー風の見た目にしました",
+        "「モデルファイルを開く」ボタンを追加しました",
+        "モデル名に日本語や記号も使えるようにしました",
         "更新したあと、更新内容を別ウィンドウで表示するようにしました",
         "設定でも更新内容を見られるようにしました",
     ]),
@@ -1239,6 +1243,13 @@ class App(_Base):
                 command=self._open_outdir)
             self.open_btn.pack(fill="x", padx=12, pady=(0, 8))
             self.fonts.append((self.open_btn, 11, "bold"))
+            self.open_model_btn = ctk.CTkButton(
+                side, text="モデルファイルを開く", height=24,
+                corner_radius=0, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=1,
+                command=self._open_rvc_model_folder)
+            self.open_model_btn.pack(fill="x", padx=12, pady=(0, 8))
+            self.fonts.append((self.open_model_btn, 11, "bold"))
             self.preset_card = ctk.CTkFrame(side, fg_color=PANEL,
                                             corner_radius=0)
             self.preset_card.pack(fill="x", pady=(6, 0))
@@ -2510,11 +2521,12 @@ class App(_Base):
             ok = send_report(payload)
             def done():
                 if ok:
-                    messagebox.showinfo(
-                        "VOXFORGE", "レポートを送りました。ありがとう！")
+                    self._mod_msg_dialog(
+                        "レポート送信",
+                        "レポートを送りました。ありがとう！")
                 else:
-                    messagebox.showerror(
-                        "VOXFORGE",
+                    self._mod_msg_dialog(
+                        "レポート送信",
                         "レポートを送れませんでした。"
                         "ネット接続を確認してください。")
             try:
@@ -2537,11 +2549,11 @@ class App(_Base):
             ok = send_report(payload)
             def done():
                 if ok:
-                    messagebox.showinfo(
-                        "VOXFORGE", "要望を送りました。ありがとう！")
+                    self._mod_msg_dialog(
+                        "改善要望", "要望を送りました。ありがとう！")
                 else:
-                    messagebox.showerror(
-                        "VOXFORGE",
+                    self._mod_msg_dialog(
+                        "改善要望",
                         "要望を送れませんでした。"
                         "ネット接続を確認してください。")
             try:
@@ -2582,6 +2594,7 @@ class App(_Base):
         dlg.title("VOXFORGE")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
+        self._mod_dialog_shell(dlg, "エラー")
         self._label(dlg, "エラー", 17, "bold").pack(
             anchor="w", padx=18, pady=(14, 2))
         self._label(dlg, text, 12, "normal", TEXT,
@@ -2618,9 +2631,12 @@ class App(_Base):
 
         rep_btn = ctk.CTkButton(brow, text="レポートを送る",
                                 fg_color=ACCENT, width=130,
+                                corner_radius=0,
                                 command=_send)
         rep_btn.pack(side="left")
         ctk.CTkButton(brow, text="閉じる", fg_color=PANEL,
+                      corner_radius=0, border_color=BTN_BORDER,
+                      border_width=1,
                       width=90, command=dlg.destroy).pack(
             side="left", padx=(10, 0))
         dlg.geometry("490x250")
@@ -2662,6 +2678,7 @@ class App(_Base):
         dlg.transient(self)
         title = (f"v{APP_VERSION} に更新されました"
                  if updated else "更新内容")
+        self._mod_dialog_shell(dlg, title)
         self._label(dlg, title, 17, "bold").pack(
             anchor="w", padx=18, pady=(14, 6))
         box = ctk.CTkTextbox(dlg, height=300, corner_radius=0,
@@ -2800,14 +2817,22 @@ class App(_Base):
         self.fonts.append((rb, 11, "bold"))
         hair()
         head("更新内容")
-        self._label(
+        _cl_labels = []
+        _vlab = self._label(
             P, f"今のバージョンは v{APP_VERSION} です。",
-            11, "normal", SUB, wraplength=430).pack(
-            anchor="w", padx=10, pady=(0, 3))
+            11, "normal", SUB, wraplength=430)
+        _vlab.pack(anchor="w", padx=10, pady=(0, 3))
+        _cl_labels.append(_vlab)
         for _ln in (CHANGELOG[0][1] if CHANGELOG else []):
-            self._label(P, "・" + _ln, 11, "normal",
-                        wraplength=430).pack(
-                anchor="w", padx=14, pady=(0, 1))
+            _nlab = self._label(P, "・" + _ln, 11, "normal",
+                                wraplength=430)
+            _nlab.pack(anchor="w", padx=14, pady=(0, 1))
+            _cl_labels.append(_nlab)
+        for _lb in _cl_labels:
+            _lb.bind(
+                "<Button-1>",
+                lambda e: self._show_changelog_dialog(
+                    self._changelog_entries()))
         urow = ctk.CTkFrame(P, fg_color=PANEL2)
         urow.pack(anchor="w", padx=10, pady=(2, 2))
         ub = ctk.CTkButton(
@@ -3568,11 +3593,29 @@ class App(_Base):
             for _w in (strip, tlab):
                 _w.bind("<ButtonPress-1>", _ds)
                 _w.bind("<B1-Motion>", _dm)
-        if getattr(self, "always_on_top", False):
-            try:
-                dlg.attributes("-topmost", True)
-            except Exception:
-                pass
+
+            def _ds_blank(e):
+                try:
+                    import customtkinter as _ctk
+                    _blocked = (
+                        _ctk.CTkButton, _ctk.CTkSlider,
+                        _ctk.CTkEntry, _ctk.CTkOptionMenu,
+                        _ctk.CTkCheckBox, _ctk.CTkRadioButton,
+                        _ctk.CTkSwitch, _ctk.CTkTextbox,
+                        _ctk.CTkSegmentedButton)
+                    _w = e.widget
+                    _d = 0
+                    while _w is not None and _d < 8:
+                        if isinstance(_w, _blocked):
+                            return
+                        _w = getattr(_w, "master", None)
+                        _d += 1
+                except Exception:
+                    return
+                _ds(e)
+            dlg.bind("<ButtonPress-1>", _ds_blank)
+            dlg.bind("<B1-Motion>", _dm)
+        self._dlg_above_menu(dlg)
         self._label(dlg, text, 12, "normal", SUB).pack(
             anchor="w", padx=14, pady=(12, 4))
         if multiline:
@@ -6838,12 +6881,21 @@ class App(_Base):
         name = self.train_name_entry.get().strip()
         if not name:
             messagebox.showinfo("VOXFORGE",
-                                "モデルの名前を入れてね（英数字）")
+                                "モデルの名前を入れてね")
             return
-        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$", name):
+        if len(name) > 40 or \
+                re.search(r'[/:*?"<>|]', name) or \
+                "\\" in name or \
+                name[-1] in ". " or \
+                name.split(".")[0].upper() in (
+                    "CON", "PRN", "AUX", "NUL") or \
+                re.match(r"^(COM|LPT)[1-9]$",
+                         name.split(".")[0].upper()):
             messagebox.showinfo(
                 "VOXFORGE",
-                "モデルの名前は英数字と _ - だけで、40文字までにしてね")
+                "モデルの名前は40文字までにしてね。"
+                "ファイル名に使えない文字 "
+                "( \\ / : * ? \" < > | ) は使えません")
             return
         self.train_name = name
         if self.material_warnings \
@@ -7299,6 +7351,104 @@ class App(_Base):
         except Exception:
             pass
 
+    def _dlg_above_menu(self, dlg):
+        """最前面表示 ON のとき、ダイアログがメニューの裏に
+        隠れないようにする (メニュー側の最前面を一時的に外し、
+        ダイアログが閉じたら戻す)。"""
+        try:
+            if getattr(self, "always_on_top", False):
+                self.attributes("-topmost", False)
+                dlg.attributes("-topmost", True)
+
+                def _restore(e=None):
+                    try:
+                        if getattr(self, "always_on_top", False):
+                            self.attributes("-topmost", True)
+                    except Exception:
+                        pass
+                dlg.bind("<Destroy>", _restore, add="+")
+        except Exception:
+            pass
+
+    def _mod_dialog_shell(self, dlg, title):
+        """ダイアログを MOD 風 (枠なし+タイトル帯+半透明+
+        ドラッグ可) にし、最前面の競合も避ける。"""
+        if THEME != "mod":
+            self._dlg_above_menu(dlg)
+            return
+        try:
+            dlg.overrideredirect(True)
+            dlg.attributes("-alpha", 0.88)
+        except Exception:
+            pass
+        strip = ctk.CTkFrame(dlg, fg_color=PANEL, corner_radius=0,
+                             height=30)
+        strip.pack(fill="x", side="top")
+        strip.pack_propagate(False)
+        tlab = self._label(strip, title, 12, "bold")
+        tlab.pack(side="left", padx=(10, 0), pady=4)
+        _drag = {"x": 0, "y": 0}
+
+        def _ds(e):
+            _drag["x"] = e.x_root - dlg.winfo_x()
+            _drag["y"] = e.y_root - dlg.winfo_y()
+
+        def _dm(e):
+            dlg.geometry(
+                f"+{e.x_root - _drag['x']}"
+                f"+{e.y_root - _drag['y']}")
+        for _w in (strip, tlab):
+            _w.bind("<ButtonPress-1>", _ds)
+            _w.bind("<B1-Motion>", _dm)
+
+        def _ds_blank(e):
+            try:
+                import customtkinter as _ctk
+                _blocked = (
+                    _ctk.CTkButton, _ctk.CTkSlider,
+                    _ctk.CTkEntry, _ctk.CTkOptionMenu,
+                    _ctk.CTkCheckBox, _ctk.CTkRadioButton,
+                    _ctk.CTkSwitch, _ctk.CTkTextbox,
+                    _ctk.CTkSegmentedButton)
+                _w = e.widget
+                _d = 0
+                while _w is not None and _d < 8:
+                    if isinstance(_w, _blocked):
+                        return
+                    _w = getattr(_w, "master", None)
+                    _d += 1
+            except Exception:
+                return
+            _ds(e)
+        dlg.bind("<ButtonPress-1>", _ds_blank)
+        dlg.bind("<B1-Motion>", _dm)
+        self._dlg_above_menu(dlg)
+
+    def _mod_msg_dialog(self, title, text):
+        """MOD 風のメッセージウィンドウ (報告の送信完了など)。"""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("VOXFORGE")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._mod_dialog_shell(dlg, title)
+        self._label(dlg, text, 12, "normal", TEXT,
+                    wraplength=400).pack(anchor="w", padx=18,
+                                         pady=(14, 8))
+        brow = ctk.CTkFrame(dlg, fg_color=BG)
+        brow.pack(fill="x", padx=18, pady=(2, 14))
+        okb = ctk.CTkButton(brow, text="OK", fg_color=ACCENT,
+                            text_color="#04222B", width=110,
+                            corner_radius=0, command=dlg.destroy)
+        okb.pack(side="left")
+        self.fonts.append((okb, 12, "bold"))
+        dlg.geometry("440x190")
+        dlg.lift()
+        dlg.focus_force()
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+
     def _show_update_dialog(self, ver):
         """更新通知ダイアログ。「今すぐ更新」でインストーラーを
         ダウンロードして起動し、アプリは終了する。"""
@@ -7307,6 +7457,7 @@ class App(_Base):
         dlg.title("VOXFORGE")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
+        self._mod_dialog_shell(dlg, "VOXFORGE")
         self._label(dlg, "新しいバージョンがあります", 17, "bold").pack(
             anchor="w", padx=18, pady=(14, 2))
         self._label(
@@ -7317,7 +7468,8 @@ class App(_Base):
             anchor="w", padx=18, pady=(2, 6))
         status = self._label(dlg, "", 12, "normal", SUB, wraplength=440)
         status.pack(anchor="w", padx=18, pady=(0, 4))
-        bar = ctk.CTkProgressBar(dlg, width=452, progress_color=ACCENT)
+        bar = ctk.CTkProgressBar(dlg, width=452, progress_color=ACCENT,
+                                 corner_radius=0)
         bar.set(0)
         bar.pack(anchor="w", padx=18, pady=(0, 6))
         brow = ctk.CTkFrame(dlg, fg_color=BG)
@@ -7328,6 +7480,7 @@ class App(_Base):
         if info.get("asset_url"):
             upd_btn = ctk.CTkButton(
                 brow, text="今すぐ更新", fg_color=ACCENT, width=130,
+                corner_radius=0,
                 state="disabled" if busy else "normal")
             upd_btn.pack(side="left")
             if busy:
@@ -7340,13 +7493,14 @@ class App(_Base):
                 text="GitHub のリリースページから入手できます。")
             page_btn = ctk.CTkButton(
                 brow, text="リリースページを開く", fg_color=ACCENT,
-                width=170,
+                width=170, corner_radius=0,
                 command=lambda: webbrowser.open(
                     info.get("html_url") or
                     "https://github.com/aron4ron/VOXFORGE/releases"))
             page_btn.pack(side="left")
         later_btn = ctk.CTkButton(
             brow, text="後で", fg_color=PANEL, width=90,
+            corner_radius=0, border_color=BTN_BORDER, border_width=1,
             command=dlg.destroy)
         later_btn.pack(side="left", padx=(10, 0))
         dlg.geometry("490x235")
