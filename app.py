@@ -349,6 +349,8 @@ SETUP_GROUPS = [
 CHANGELOG = [
     ("2.3.0", [
         "エラーが出たときに、その場でレポートを送るボタンを表示するようにしました",
+        "レポート・要望の入力欄を広くしました（5行くらい）",
+        "入力ダイアログも半透明にして、ドラッグで動かせるようにしました",
         "更新したあと、更新内容を別ウィンドウで表示するようにしました",
         "設定でも更新内容を見られるようにしました",
     ]),
@@ -2499,7 +2501,7 @@ class App(_Base):
         mode, err = self._last_error or (getattr(self, "mode", ""), "")
         note = self._mod_input_dialog(
             "困っていることを書いてください（空でも送れます）",
-            "レポート送信")
+            "レポート送信", multiline=True)
         if note is None:
             return
         payload = build_report(mode, err, note)
@@ -2525,7 +2527,7 @@ class App(_Base):
         """設定ビューの「改善要望を送る」。"""
         text = self._mod_input_dialog(
             "欲しい機能や改善してほしいことを書いてください",
-            "改善要望")
+            "改善要望", multiline=True)
         if text is None or not text.strip():
             return
         payload = build_report(getattr(self, "mode", ""), "",
@@ -3533,7 +3535,8 @@ class App(_Base):
             b.pack(side="left", padx=3)
             self.fonts.append((b, 12, "bold"))
 
-    def _mod_input_dialog(self, text, title, initial=""):
+    def _mod_input_dialog(self, text, title, initial="",
+                          multiline=False):
         """MOD風の入力ダイアログ (最前面ONでも裏に隠れない)。"""
         result = {"value": None}
         dlg = ctk.CTkToplevel(self)
@@ -3542,12 +3545,29 @@ class App(_Base):
         dlg.transient(self)
         if THEME == "mod":
             dlg.overrideredirect(True)
+            try:
+                dlg.attributes("-alpha", 0.88)
+            except Exception:
+                pass
             strip = ctk.CTkFrame(dlg, fg_color=PANEL,
                                  corner_radius=0, height=30)
             strip.pack(fill="x")
             strip.pack_propagate(False)
-            self._label(strip, title, 12, "bold").pack(
-                side="left", padx=(10, 0), pady=4)
+            tlab = self._label(strip, title, 12, "bold")
+            tlab.pack(side="left", padx=(10, 0), pady=4)
+            _drag = {"x": 0, "y": 0}
+
+            def _ds(e):
+                _drag["x"] = e.x_root - dlg.winfo_x()
+                _drag["y"] = e.y_root - dlg.winfo_y()
+
+            def _dm(e):
+                dlg.geometry(
+                    f"+{e.x_root - _drag['x']}"
+                    f"+{e.y_root - _drag['y']}")
+            for _w in (strip, tlab):
+                _w.bind("<ButtonPress-1>", _ds)
+                _w.bind("<B1-Motion>", _dm)
         if getattr(self, "always_on_top", False):
             try:
                 dlg.attributes("-topmost", True)
@@ -3555,15 +3575,28 @@ class App(_Base):
                 pass
         self._label(dlg, text, 12, "normal", SUB).pack(
             anchor="w", padx=14, pady=(12, 4))
-        entry = ctk.CTkEntry(
-            dlg, height=30, corner_radius=0, fg_color=ENTRY_BG,
-            border_color=BTN_BORDER, border_width=1)
-        entry.pack(fill="x", padx=14, pady=(0, 8))
-        if initial:
-            entry.insert(0, initial)
+        if multiline:
+            entry = ctk.CTkTextbox(
+                dlg, height=118, corner_radius=0,
+                fg_color=ENTRY_BG, border_color=BTN_BORDER,
+                border_width=1, wrap="word")
+            entry.pack(fill="x", padx=14, pady=(0, 8))
+            self.fonts.append((entry, 12, "normal"))
+            if initial:
+                entry.insert("1.0", initial)
+        else:
+            entry = ctk.CTkEntry(
+                dlg, height=30, corner_radius=0, fg_color=ENTRY_BG,
+                border_color=BTN_BORDER, border_width=1)
+            entry.pack(fill="x", padx=14, pady=(0, 8))
+            if initial:
+                entry.insert(0, initial)
 
         def ok():
-            result["value"] = entry.get()
+            if multiline:
+                result["value"] = entry.get("1.0", "end-1c")
+            else:
+                result["value"] = entry.get()
             dlg.destroy()
 
         def cancel():
@@ -3583,12 +3616,14 @@ class App(_Base):
             command=cancel)
         cnb.pack(side="right", padx=(0, 6))
         self.fonts.append((cnb, 12, "bold"))
-        entry.bind("<Return>", lambda e: ok())
+        if not multiline:
+            entry.bind("<Return>", lambda e: ok())
         entry.bind("<Escape>", lambda e: cancel())
         try:
             x = self.winfo_rootx() + (self.winfo_width() - 340) // 2
             y = self.winfo_rooty() + 120
-            dlg.geometry(f"340x172+{x}+{y}")
+            dlg.geometry(
+                f"340x{300 if multiline else 172}+{x}+{y}")
         except Exception:
             pass
         try:
