@@ -187,18 +187,40 @@ class Streamer:
         self.stop_event = threading.Event()
         self.pending_model = None  # (pth, index) 切り替え予約
         self.pending_monitor = None  # モニター device 番号 (-1 はなし)
+        self.pending_input = None  # マイク device 番号への切替予約
+        self.pending_output = None  # 出力 device 番号への切替予約
+        self.pending_app = None  # アプリ pid への切替予約
+        self.in_stream = None
+        self.out_stream = None
+        self.input_kind = "app" if getattr(
+            args, "app_pid", None) else "mic"
+        self.app_pid_cur = getattr(args, "app_pid", None)
         self.mon_stream = None
         self.mon_device = args.monitor_device
         self.pitch = int(args.pitch)
         self.index_rate = float(args.index_rate)
         self.protect = float(args.protect)
         self.bypass = False  # True の間は変換せず素の声をそのまま出す
+        self.gain_db = float(getattr(args, "gain_db", 0.0))
+        self.gain = 10 ** (self.gain_db / 20)
         self._out_cur = None
         self._out_off = 0
         self._mon_cur = None
         self._mon_off = 0
         self.underruns = 0
         self.times = []
+        self.app_proc = None  # appcap.exe subprocess (app input)
+        self.rec_file = None  # soundfile handle (--record)
+        if getattr(args, "record", ""):
+            try:
+                import soundfile as sf
+                self.rec_file = sf.SoundFile(
+                    args.record, mode="w", samplerate=SR,
+                    channels=1, subtype="PCM_16")
+                print(f"RT_REC {args.record}", flush=True)
+            except Exception as e:
+                print(f"RT_REC_ERROR {e}", flush=True)
+                self.rec_file = None
 
     # --- sounddevice callbacks (リアルタイムスレッド) ---
     def _in_cb(self, indata, frames, time_info, status):
@@ -212,6 +234,94 @@ class Streamer:
                 self.in_q.put_nowait(block)
             except Exception:
                 pass
+
+    def _push_block(self, block):
+        try:
+            self.in_q.put_nowait(block)
+        except Exception:
+            try:
+                self.in_q.get_nowait()
+                self.in_q.put_nowait(block)
+            except Exception:
+                pass
+
+    def _app_stderr(self, proc):
+        try:
+            for raw_line in proc.stderr:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if line.startswith("APPCAP_ERROR"):
+                    print(f"RT_ERROR アプリ音声の取得に失敗しました: "
+                          f"{line}", flush=True)
+                    self.stop_event.set()
+                elif line.startswith("APPCAP_READY"):
+                    print("RT_APP_READY", flush=True)
+        except Exception:
+            pass
+
+    def _start_app_reader(self, pid):
+        threading.Thread(target=self._app_read, args=(pid,),
+                         daemon=True).start()
+
+    def _stop_app_reader(self):
+        proc = self.app_proc
+        self.app_proc = None
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    def _app_read(self, pid):
+        # appcap.exe <pid>: PCM16/48k/stereo on stdout -> mono
+        # float32 blocks of self.block frames into in_q.
+        import subprocess
+        import numpy as np
+        exe = os.path.join(BASE, "appcap.exe")
+        try:
+            proc = subprocess.Popen(
+                [exe, str(pid)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE)
+        except Exception as e:
+            print(f"RT_ERROR appcap.exe を起動できません: {e}",
+                  flush=True)
+            self.stop_event.set()
+            return
+        self.app_proc = proc
+        threading.Thread(target=self._app_stderr, args=(proc,),
+                         daemon=True).start()
+        raw = proc.stdout
+        buf = bytearray()
+        frame_bytes = 4  # int16 x 2ch
+        try:
+            while not self.stop_event.is_set():
+                chunk = raw.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while len(buf) >= self.block * frame_bytes:
+                    n = self.block * frame_bytes
+                    piece = bytes(buf[:n])
+                    del buf[:n]
+                    x = np.frombuffer(piece, dtype=np.int16) \
+                        .astype(np.float32) / 32768.0
+                    mono = x.reshape(-1, 2).mean(axis=1)
+                    self._push_block(mono.copy())
+        except Exception:
+            pass
+        # 自分が現在のリーダーでなくなっていたら (切替済み) 静かに終る
+        if self.app_proc is not proc:
+            return
+        if not self.stop_event.is_set():
+            print("RT_APP_END", flush=True)
+            self.stop_event.set()
 
     def _pull(self, q, cur_attr, off_attr, frames):
         import numpy as np
@@ -316,6 +426,96 @@ class Streamer:
                     self.mon_stream = None
                     self.mon_device = None
 
+    # --- 入力/出力のライブ切替 (ワーカースレッドから呼ぶ) ---
+    def _swap_output(self, idx):
+        import sounddevice as sd
+        old_stream = self.out_stream
+        old_device = self.args.output_device
+        if old_stream is not None:
+            try:
+                old_stream.stop()
+                old_stream.close()
+            except Exception:
+                pass
+            self.out_stream = None
+        try:
+            stream = sd.OutputStream(
+                samplerate=SR, blocksize=self.block, device=idx,
+                channels=1, dtype="float32", latency="low",
+                callback=self._out_cb)
+            stream.start()
+            self.out_stream = stream
+            self.args.output_device = idx
+            print(f"RT_OUTPUT {idx}", flush=True)
+        except Exception as e:
+            print(f"RT_OUTPUT_ERROR {e}", flush=True)
+            if old_device is not None:
+                try:
+                    stream = sd.OutputStream(
+                        samplerate=SR, blocksize=self.block,
+                        device=old_device, channels=1,
+                        dtype="float32", latency="low",
+                        callback=self._out_cb)
+                    stream.start()
+                    self.out_stream = stream
+                except Exception:
+                    self.out_stream = None
+
+    def _open_mic(self, idx):
+        import sounddevice as sd
+        stream = sd.InputStream(
+            samplerate=SR, blocksize=self.block, device=idx,
+            channels=1, dtype="float32", latency="low",
+            callback=self._in_cb)
+        stream.start()
+        return stream
+
+    def _swap_input_mic(self, idx):
+        old_kind = self.input_kind
+        old_dev = self.args.input_device
+        old_pid = self.app_pid_cur
+        if self.input_kind == "app":
+            self._stop_app_reader()
+        if self.in_stream is not None:
+            try:
+                self.in_stream.stop()
+                self.in_stream.close()
+            except Exception:
+                pass
+            self.in_stream = None
+        try:
+            self.in_stream = self._open_mic(idx)
+            self.input_kind = "mic"
+            self.args.input_device = idx
+            self.app_pid_cur = None
+            print(f"RT_INPUT {idx}", flush=True)
+        except Exception as e:
+            print(f"RT_INPUT_ERROR {e}", flush=True)
+            if old_kind == "app" and old_pid:
+                self.input_kind = "app"
+                self.app_pid_cur = old_pid
+                self._start_app_reader(old_pid)
+            elif old_dev is not None:
+                try:
+                    self.in_stream = self._open_mic(old_dev)
+                    self.input_kind = "mic"
+                except Exception:
+                    self.in_stream = None
+
+    def _swap_input_app(self, pid):
+        if self.in_stream is not None:
+            try:
+                self.in_stream.stop()
+                self.in_stream.close()
+            except Exception:
+                pass
+            self.in_stream = None
+        self._stop_app_reader()
+        self.input_kind = "app"
+        self.app_pid_cur = pid
+        self._start_app_reader(pid)
+        print(f"RT_APP {pid}", flush=True)
+
     # --- 変換ワーカー ---
     def _worker(self):
         n = 0
@@ -328,10 +528,29 @@ class Streamer:
                 idx = self.pending_monitor
                 self.pending_monitor = None
                 self._swap_monitor(idx)
+            if self.pending_output is not None:
+                idx = self.pending_output
+                self.pending_output = None
+                self._swap_output(idx)
+            if self.pending_input is not None:
+                idx = self.pending_input
+                self.pending_input = None
+                self._swap_input_mic(idx)
+            if self.pending_app is not None:
+                pid = self.pending_app
+                self.pending_app = None
+                self._swap_input_app(pid)
             try:
                 block = self.in_q.get(timeout=0.2)
             except Exception:
                 continue
+            if self.gain != 1.0:
+                block = block * self.gain
+            if self.rec_file is not None:
+                try:
+                    self.rec_file.write(block)
+                except Exception:
+                    self.rec_file = None
             t0 = time.perf_counter()
             if self.bypass:
                 # 素の声パススルー: 変換せず入力をそのまま出力する。
@@ -389,6 +608,12 @@ class Streamer:
                             self.pending_model = (pth.strip(), idx.strip())
                         elif key == "monitor":
                             self.pending_monitor = int(float(val))
+                        elif key == "input":
+                            self.pending_input = int(float(val))
+                        elif key == "output":
+                            self.pending_output = int(float(val))
+                        elif key == "app":
+                            self.pending_app = int(float(val))
                         elif key == "pitch":
                             self.pitch = int(float(val))
                         elif key == "index_rate":
@@ -398,6 +623,28 @@ class Streamer:
                         elif key == "gate":
                             self.changer.vc_model.input_sensitivity = \
                                 10 ** (float(val) / 20)
+                        elif key == "gain_db":
+                            self.gain_db = float(val)
+                            self.gain = 10 ** (self.gain_db / 20)
+                        elif key == "record":
+                            if self.rec_file is not None:
+                                try:
+                                    self.rec_file.close()
+                                except Exception:
+                                    pass
+                                self.rec_file = None
+                                print(f"RT_REC_DONE "
+                                      f"{self.args.record}",
+                                      flush=True)
+                            if val.strip():
+                                import soundfile as sf
+                                self.rec_file = sf.SoundFile(
+                                    val.strip(), mode="w",
+                                    samplerate=SR, channels=1,
+                                    subtype="PCM_16")
+                                self.args.record = val.strip()
+                                print(f"RT_REC {val.strip()}",
+                                      flush=True)
                         elif key == "bypass":
                             self.bypass = val.strip() not in ("0", "")
                             print(f"RT_BYPASS "
@@ -413,12 +660,16 @@ class Streamer:
     def run(self):
         import sounddevice as sd
         block = self.block
-        in_stream = sd.InputStream(
-            samplerate=SR, blocksize=block, device=self.args.input_device,
-            channels=1, dtype="float32", latency="low", callback=self._in_cb)
-        out_stream = sd.OutputStream(
-            samplerate=SR, blocksize=block, device=self.args.output_device,
-            channels=1, dtype="float32", latency="low", callback=self._out_cb)
+        app_mode = getattr(self.args, "app_pid", None) is not None
+        if not app_mode:
+            self.in_stream = sd.InputStream(
+                samplerate=SR, blocksize=block,
+                device=self.args.input_device, channels=1,
+                dtype="float32", latency="low", callback=self._in_cb)
+        self.out_stream = sd.OutputStream(
+            samplerate=SR, blocksize=block,
+            device=self.args.output_device, channels=1,
+            dtype="float32", latency="low", callback=self._out_cb)
         if self.args.monitor_device is not None:
             self.mon_stream = sd.OutputStream(
                 samplerate=SR, blocksize=block,
@@ -427,8 +678,11 @@ class Streamer:
                 callback=self._mon_cb)
         worker = threading.Thread(target=self._worker, daemon=True)
         watcher = threading.Thread(target=self._stdin_watch, daemon=True)
-        in_stream.start()
-        out_stream.start()
+        if app_mode:
+            self._start_app_reader(self.args.app_pid)
+        else:
+            self.in_stream.start()
+        self.out_stream.start()
         if self.mon_stream:
             self.mon_stream.start()
         worker.start()
@@ -437,13 +691,34 @@ class Streamer:
             while not self.stop_event.is_set():
                 time.sleep(0.1)
         finally:
-            for s in (in_stream, out_stream, self.mon_stream):
+            for s in (self.in_stream, self.out_stream,
+                      self.mon_stream):
                 if s is not None:
                     try:
                         s.stop()
                         s.close()
                     except Exception:
                         pass
+            if self.app_proc is not None:
+                try:
+                    self.app_proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    self.app_proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        self.app_proc.terminate()
+                    except Exception:
+                        pass
+                self.app_proc = None
+            if self.rec_file is not None:
+                try:
+                    self.rec_file.close()
+                except Exception:
+                    pass
+                self.rec_file = None
+                print(f"RT_REC_DONE {self.args.record}", flush=True)
         return 0
 
 
@@ -476,9 +751,12 @@ def main():
     ap.add_argument("--index-rate", type=float, default=0.75)
     ap.add_argument("--protect", type=float, default=0.5)
     ap.add_argument("--gate", type=float, default=-50.0)
+    ap.add_argument("--gain-db", type=float, default=0.0)
     ap.add_argument("--block", type=float, default=0.25)
     ap.add_argument("--device", default="")
     ap.add_argument("--input-device", type=int, default=None)
+    ap.add_argument("--app-pid", type=int, default=None)
+    ap.add_argument("--record", default="")
     ap.add_argument("--output-device", type=int, default=None)
     ap.add_argument("--monitor-device", type=int, default=None)
     ap.add_argument("--list-devices", action="store_true")

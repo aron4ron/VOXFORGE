@@ -44,7 +44,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "1.6.6"
+APP_VERSION = "2.0.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -191,6 +191,27 @@ HOVER_BLUE = "#6395C9"
 STATUS_RED = "#FF6B6B"
 STATUS_ORANGE = "#FFB86B"
 
+# 2026-12-01: MODメニュー版へ完全移行 (Suzu 決定)。テーマは MOD 固定で、
+# 通常テーマには戻さない。SEL_BG は選択中カードの塗り。
+THEME = "mod"
+SEL_BG = "#2F4A66"
+if THEME == "mod":
+    BG = "#0A0D12"
+    PANEL = "#131922"
+    PANEL2 = "#10151D"
+    BORDER = "#24404F"
+    TEXT = "#EAF6FF"
+    SUB = "#9DB4C6"
+    ACCENT = "#00BFE6"
+    BLUE = "#00BFE6"
+    GREEN = "#43E97B"
+    BTN_BG = "#1B2530"
+    BTN_BORDER = "#2E4A5A"
+    ENTRY_BG = "#07090C"
+    HOVER_BLUE = "#4FE0FF"
+    STATUS_RED = "#FF5252"
+    SEL_BG = "#0D3A47"
+
 # 2026-11-22 (v1.3.0): ピアノ化・ギター化・楽譜化モードは Suzu の
 # 指示で廃止した。
 # 2026-11-22 (v1.4.0): Suzu の指示で「モデル学習」モードを追加。
@@ -305,14 +326,10 @@ SETUP_STEP_LABELS = {
 # 表示用の容量はインストーラーの表記 (9.9 GB / +0.8 GB / +5.5 GB) に合わせる
 # v1.6.0 で venv を全エンジン共通に統合したため、追加分の容量は小さくなった
 SETUP_GROUPS = [
-    {"key": "engine", "title": "分離・読み上げエンジン",
+    {"key": "engine", "title": "分離エンジン",
      "size": "約 9.6 GB",
-     "desc": "曲を「歌声」と「伴奏」に分ける機能（Demucs）と、文章を読み上げる機能（VOICEVOX）が使えるようになります",
-     "steps": ["python", "venv", "vc_bin", "voicevox"]},
-    {"key": "seedvc", "title": "キャラクターに歌わせる（ずんだもん等）",
-     "size": "約 0.8 GB",
-     "desc": "短い声のサンプルを元に、ずんだもん等のキャラクターの声で曲を歌わせる機能です（参照ボイス方式／Seed-VC）",
-     "steps": ["vc_venv"]},
+     "desc": "曲を「歌声」と「伴奏」に分ける機能（Demucs）が使えるようになります",
+     "steps": ["python", "venv", "vc_bin"]},
     {"key": "rvc", "title": "学習モデルで歌わせる（RVC）",
      "size": "約 5.5 GB",
      "desc": "自分で学習させた声のモデルで歌わせたり、声のモデルを作ったりする機能です",
@@ -566,9 +583,8 @@ class App(_Base):
             self.whisper = "normal"
         self.vc_keyauto = bool(self.settings.get("vc_keyauto", True))
         self.vc_clean = bool(self.settings.get("vc_clean", True))
-        self.sing_engine = self.settings.get("sing_engine", "seedvc")
-        if self.sing_engine not in ("seedvc", "rvc"):
-            self.sing_engine = "seedvc"
+        # 2026-12-01: Seed-VC は廃止 (Suzu 指示)。歌わせるは RVC 専用。
+        self.sing_engine = "rvc"
         self.rvc_models = scan_rvc_models()
         self.rvc_model = self.settings.get("rvc_model", "")
         if self.rvc_model not in [m["name"] for m in self.rvc_models]:
@@ -625,6 +641,28 @@ class App(_Base):
         self.rt_bypass = False       # 素の声パススルー中か (v1.6.6)
         self.hotkey_bypass = str(self.settings.get("hotkey_bypass", ""))
         self.hotkey_rt = str(self.settings.get("hotkey_rt", ""))
+        self.hotkey_menu = str(self.settings.get("hotkey_menu", ""))
+        self.rt_source = str(self.settings.get("rt_source", "mic"))
+        if self.rt_source not in ("mic", "app"):
+            self.rt_source = "mic"
+        self.rt_app_exe = str(self.settings.get("rt_app_exe", ""))
+        self.rt_app_map = {}
+        self.rt_rec_on = False
+        self.rt_rec_path = ""
+        self.rt_end_msg = "" 
+        try:
+            self.rt_gain_db = float(
+                self.settings.get("rt_gain_db", 0))
+        except Exception:
+            self.rt_gain_db = 0.0
+        self.rt_gain_db = max(-20.0, min(20.0, self.rt_gain_db))
+        self.rt_active_in = ""
+        self.rt_active_out = ""
+        self.rt_active_source = self.rt_source
+        self.rt_pending_in = None
+        self.rt_pending_out = None
+        self.always_on_top = bool(
+            self.settings.get("always_on_top", False))
         self.rt_presets = []
         for _ent in self.settings.get("rt_presets", []) or []:
             if isinstance(_ent, dict) and _ent.get("name") \
@@ -637,6 +675,8 @@ class App(_Base):
                     "protect": float(_ent.get("protect", 0.5)),
                     "hotkey": str(_ent.get("hotkey", "")),
                 })
+        self.rt_preset_sel = (self.rt_presets[0]["name"]
+                              if self.rt_presets else "")
         self.hotkey_queue = queue.Queue()
         self._hk_actions = {}        # hotkey id -> (種別, 名前)
         self._hk_tid = None          # ホットキー登録スレッドの ID
@@ -695,21 +735,55 @@ class App(_Base):
         # 2026-11-22 (v1.3.0): 文字は通常 (1.0倍) 固定になり、モードも
         # 2つに減ったので、1.0倍・全モードでの実測に合わせて再設定。
         win_h = WIN_H
-        self.minsize(1240, win_h)
-        try:
-            sw = self.winfo_screenwidth()
-            sh = self.winfo_screenheight()
-            wx = max(0, (sw - 1360) // 2)
-            wy = max(0, (sh - win_h) // 2 - 40)
-            self.geometry(f"1360x{win_h}+{wx}+{wy}")
-        except Exception:
-            self.geometry(f"1360x{win_h}")
+        if THEME == "mod":
+            self.minsize(560, 620)
+            _h0 = 740  # 全モード RT と同じサイズ (600x740)
+            try:
+                sw = self.winfo_screenwidth()
+                sh = self.winfo_screenheight()
+                wx = max(0, (sw - 600) // 2)
+                wy = max(0, (sh - _h0) // 2 - 40)
+                self.geometry(f"600x{_h0}+{wx}+{wy}")
+            except Exception:
+                self.geometry(f"600x{_h0}")
+        else:
+            self.minsize(1240, win_h)
+            try:
+                sw = self.winfo_screenwidth()
+                sh = self.winfo_screenheight()
+                wx = max(0, (sw - 1360) // 2)
+                wy = max(0, (sh - win_h) // 2 - 40)
+                self.geometry(f"1360x{win_h}+{wx}+{wy}")
+            except Exception:
+                self.geometry(f"1360x{win_h}")
         self.configure(fg_color=BG)
         ctk.set_appearance_mode("dark")
+        # MOD theme: make the whole window genuinely translucent so
+        # whatever is behind (desktop / Discord / a game) shows
+        # through the panels, like a real mod-menu overlay.
+        if THEME == "mod":
+            try:
+                self.attributes("-alpha", 0.88)
+            except Exception:
+                pass
+            try:
+                self.overrideredirect(True)
+            except Exception:
+                pass
         # Show the splash first; the main window appears when it ends.
         self.withdraw()
 
         self._build()
+        self._mod_compactify()
+        self._mod_portrait()
+        if THEME == "mod":
+            self._blank_drag = False
+            self.bind("<Button-1>", self._mod_drag_maybe,
+                      add="+")
+            self.bind("<B1-Motion>", self._mod_drag_motion,
+                      add="+")
+            self.bind("<ButtonRelease-1>", self._mod_drag_end,
+                      add="+")
         self._apply_mode()
         self._apply_text_size()
         self._rebuild_ref_menu()
@@ -730,14 +804,16 @@ class App(_Base):
         self.after(100, self._poll_queue)
         self.after(350, self._rt_poll)
         self.after(200, self._hotkey_poll)
+        self.after(4000, self._model_watch_poll)
         self.after(600, self._hotkeys_register)
         # 更新チェックは裏で静かに行う (失敗しても通常起動)
         threading.Thread(target=self._update_check_worker,
                          daemon=True).start()
         self._show_splash()
         # 外枠の角丸を DWM に明示指定 (ウィンドウ表示後に hwnd が確定する)
-        self.after(150, lambda: _apply_dwm_round(self))
-        self.after(900, lambda: _apply_dwm_round(self))
+        if THEME != "mod":
+            self.after(150, lambda: _apply_dwm_round(self))
+            self.after(900, lambda: _apply_dwm_round(self))
 
 
     # ---------- splash ----------
@@ -847,151 +923,231 @@ class App(_Base):
         return lb
 
     def _build(self):
-        # ----- header: wordmark (left), env status + actions (right) -----
-        head = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
-        head.pack(fill="x")
-        hleft = ctk.CTkFrame(head, fg_color=PANEL)
-        hleft.pack(side="left", padx=18, pady=10)
-        # Header logo: pre-rendered champagne-gold wordmark (transparent
-        # PNG, same artwork direction as the splash). Falls back to a
-        # plain text wordmark when the file is missing.
-        self._logo_img = None
-        try:
-            _lp = os.path.join(BASE, "logo_header.png")
-            if os.path.exists(_lp):
-                from PIL import Image as _PILImage
-                _im = _PILImage.open(_lp)
-                self._logo_img = ctk.CTkImage(
-                    light_image=_im, dark_image=_im, size=(216, 44))
-                ctk.CTkLabel(hleft, image=self._logo_img, text="").pack(
-                    side="left")
-            else:
-                raise FileNotFoundError(_lp)
-        except Exception:
-            self._label(hleft, "VOXFORGE", 24, "bold").pack(side="left")
-        self._label(hleft, f"v{APP_VERSION}", 11, "normal", SUB).pack(
-            side="left", padx=(10, 0), pady=(18, 0))
-        self.setup_btn = ctk.CTkButton(
-            head, text="\u2699 設定", width=150, height=38,
-            corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._open_settings)
-        self.setup_btn.pack(side="right", padx=(0, 10), pady=10)
-        self.fonts.append((self.setup_btn, 13, "bold"))
-        self.play_latest_btn = ctk.CTkButton(
-            head, text="\u25b6 最新の出力を再生", width=200, height=38,
-            corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._play_latest)
-        self.play_latest_btn.pack(side="right", padx=(0, 6), pady=10)
-        self.fonts.append((self.play_latest_btn, 14, "bold"))
-        self.multi_btn = ctk.CTkButton(
-            head, text="\uFF0B もう1つ起動", width=150, height=38,
-            corner_radius=18, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._launch_another)
-        self.multi_btn.pack(side="right", padx=(0, 6), pady=10)
-        self.fonts.append((self.multi_btn, 14, "bold"))
-        # グループごとの導入状態ドット。追加セットアップの
-        # グループ分けと一致させ (分離 / キャラ歌唱 / RVC)、
-        # 判定は _setup_group_state に統一する。色はカードと
-        # 同じ仕様: 導入済み=緑 / 一部完了・失敗=オレンジ /
-        # 未導入=赤。短いラベル+ドットだけの省スペース表示。
-        self.env_status_labels = {}
-        _st_color = {"done": GREEN, "partial": STATUS_ORANGE,
-                     "none": STATUS_RED}
-        _st_short = {"engine": "分離", "seedvc": "キャラ歌唱",
-                     "rvc": "RVC"}
-        for g in reversed(SETUP_GROUPS):
-            key = g["key"]
+        _MOD = (THEME == "mod")
+        _RAD = 4 if _MOD else 18        # header buttons
+        _RAD_CARD = 4 if _MOD else 16   # cards / bottom bar
+        _HDR_H = 30 if _MOD else 38     # header button height
+        if _MOD:
+            self._build_mod_header()
+        else:
+            # ----- header: wordmark (left), env status + actions (right) -----
+            head = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
+            head.pack(fill="x")
+            hleft = ctk.CTkFrame(head, fg_color=PANEL)
+            hleft.pack(side="left", padx=18, pady=10)
+            # Header logo: pre-rendered champagne-gold wordmark (transparent
+            # PNG, same artwork direction as the splash). Falls back to a
+            # plain text wordmark when the file is missing.
+            self._logo_img = None
             try:
-                st = _setup_group_state(g)
+                _lp = os.path.join(BASE, "logo_header.png")
+                if os.path.exists(_lp):
+                    from PIL import Image as _PILImage
+                    _im = _PILImage.open(_lp)
+                    self._logo_img = ctk.CTkImage(
+                        light_image=_im, dark_image=_im, size=(150, 30) if _MOD else (216, 44))
+                    ctk.CTkLabel(hleft, image=self._logo_img, text="").pack(
+                        side="left")
+                else:
+                    raise FileNotFoundError(_lp)
             except Exception:
-                st = "none"
-            lbl = self._label(head, "\u25cf " + _st_short.get(key, key),
-                              12, "bold", _st_color[st])
-            lbl.pack(side="right", padx=(0, 8))
-            self.env_status_labels[key] = lbl
+                self._label(hleft, "VOXFORGE", 24, "bold").pack(side="left")
+            self._label(hleft, f"v{APP_VERSION}", 11, "normal", SUB).pack(
+                side="left", padx=(10, 0), pady=(18, 0))
+            self.setup_btn = ctk.CTkButton(
+                head, text="\u2699 設定", width=150, height=_HDR_H,
+                corner_radius=_RAD, fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=2, command=self._open_settings)
+            self.setup_btn.pack(side="right", padx=(0, 10), pady=10)
+            self.fonts.append((self.setup_btn, 13, "bold"))
+            self.play_latest_btn = ctk.CTkButton(
+                head, text="\u25b6 最新の出力を再生", width=200, height=_HDR_H,
+                corner_radius=_RAD, fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=2, command=self._play_latest)
+            self.play_latest_btn.pack(side="right", padx=(0, 6), pady=10)
+            self.fonts.append((self.play_latest_btn, 14, "bold"))
+            self.multi_btn = ctk.CTkButton(
+                head, text="\uFF0B もう1つ起動", width=150, height=_HDR_H,
+                corner_radius=_RAD, fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=2, command=self._launch_another)
+            self.multi_btn.pack(side="right", padx=(0, 6), pady=10)
+            self.fonts.append((self.multi_btn, 14, "bold"))
+            # グループごとの導入状態ドット。追加セットアップの
+            # グループ分けと一致させ (分離 / キャラ歌唱 / RVC)、
+            # 判定は _setup_group_state に統一する。色はカードと
+            # 同じ仕様: 導入済み=緑 / 一部完了・失敗=オレンジ /
+            # 未導入=赤。短いラベル+ドットだけの省スペース表示。
+            self.env_status_labels = {}
+            _st_color = {"done": GREEN, "partial": STATUS_ORANGE,
+                         "none": STATUS_RED}
+            _st_short = {"engine": "分離", "seedvc": "キャラ歌唱",
+                         "rvc": "RVC"}
+            for g in reversed(SETUP_GROUPS):
+                key = g["key"]
+                try:
+                    st = _setup_group_state(g)
+                except Exception:
+                    st = "none"
+                lbl = self._label(head, "\u25cf " + _st_short.get(key, key),
+                                  12, "bold", _st_color[st])
+                lbl.pack(side="right", padx=(0, 8))
+                self.env_status_labels[key] = lbl
 
-        # ----- bottom action bar: status / progress / start -----
-        abar = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
-        abar.pack(side="bottom", fill="x")
-        self.start_btn = ctk.CTkButton(
-            abar, text="変換スタート", width=230, height=56,
-            fg_color=ACCENT, hover_color=HOVER_BLUE, corner_radius=16,
-            text_color="#FFFFFF",
-            font=ctk.CTkFont(size=20, weight="bold"), command=self._start)
-        self.start_btn.pack(side="right", padx=(8, 16), pady=12)
-        self.fonts.append((self.start_btn, 20, "bold"))
-        self.cancel_btn = ctk.CTkButton(
-            abar, text="変換をやめる", width=140, height=56, corner_radius=16,
-            fg_color="#4A3333", border_color="#C04545", border_width=2,
-            state="disabled", command=self._cancel_job)
-        self.cancel_btn.pack(side="right", pady=12)
-        self.fonts.append((self.cancel_btn, 14, "bold"))
-        aprog = ctk.CTkFrame(abar, fg_color=PANEL)
-        aprog.pack(side="left", fill="x", expand=True, padx=(16, 4), pady=8)
-        srow = ctk.CTkFrame(aprog, fg_color=PANEL)
-        srow.pack(fill="x")
-        self.status_label = self._label(srow, "待機中", 15, "bold")
-        self.status_label.pack(side="left")
-        self.retry_btn = ctk.CTkButton(
-            srow, text="もう一度試す", width=118, height=30, corner_radius=15,
-            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
-            command=self._retry)
-        self.retry_btn.pack(side="right", padx=(6, 0))
-        self.retry_btn.pack_forget()
-        self.fonts.append((self.retry_btn, 13, "bold"))
-        self.time_label = self._label(srow, "", 12, "normal", SUB)
-        self.time_label.pack(side="right")
-        prow2 = ctk.CTkFrame(aprog, fg_color=PANEL)
-        prow2.pack(fill="x", pady=(4, 0))
-        self.progress = ctk.CTkProgressBar(
-            prow2, height=14, corner_radius=7, progress_color=ACCENT,
-            fg_color=ENTRY_BG)
-        self.progress.set(0)
-        self.progress.pack(side="left", fill="x", expand=True)
-        self.progress_pct = self._label(prow2, "0%", 12, "bold", SUB)
-        self.progress_pct.pack(side="left", padx=(8, 0))
-        self.result_label = self._label(aprog, "", 12, "normal", SUB,
-                                        wraplength=560)
-        self.result_label.pack(anchor="w", pady=(3, 0))
+        if _MOD:
+            self._build_mod_footer()
+        else:
+            # ----- bottom action bar: status / progress / start -----
+            abar = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
+            abar.pack(side="bottom", fill="x")
+            self.start_btn = ctk.CTkButton(
+                abar, text="変換スタート", width=230, height=42 if _MOD else 56,
+                fg_color=ACCENT, hover_color=HOVER_BLUE, corner_radius=_RAD_CARD,
+                text_color="#FFFFFF",
+                font=ctk.CTkFont(size=20, weight="bold"), command=self._start)
+            self.start_btn.pack(side="right", padx=(8, 16), pady=12)
+            self.fonts.append((self.start_btn, 20, "bold"))
+            self.cancel_btn = ctk.CTkButton(
+                abar, text="変換をやめる", width=140, height=42 if _MOD else 56, corner_radius=_RAD_CARD,
+                fg_color="#4A3333", border_color="#C04545", border_width=2,
+                state="disabled", command=self._cancel_job)
+            self.cancel_btn.pack(side="right", pady=12)
+            self.fonts.append((self.cancel_btn, 14, "bold"))
+            aprog = ctk.CTkFrame(abar, fg_color=PANEL)
+            aprog.pack(side="left", fill="x", expand=True, padx=(16, 4), pady=8)
+            srow = ctk.CTkFrame(aprog, fg_color=PANEL)
+            srow.pack(fill="x")
+            self.status_label = self._label(srow, "待機中", 15, "bold")
+            self.status_label.pack(side="left")
+            self.retry_btn = ctk.CTkButton(
+                srow, text="もう一度試す", width=118, height=30, corner_radius=15,
+                fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+                command=self._retry)
+            self.retry_btn.pack(side="right", padx=(6, 0))
+            self.retry_btn.pack_forget()
+            self.fonts.append((self.retry_btn, 13, "bold"))
+            self.time_label = self._label(srow, "", 12, "normal", SUB)
+            self.time_label.pack(side="right")
+            prow2 = ctk.CTkFrame(aprog, fg_color=PANEL)
+            prow2.pack(fill="x", pady=(4, 0))
+            self.progress = ctk.CTkProgressBar(
+                prow2, height=8 if _MOD else 14, corner_radius=4 if _MOD else 7, progress_color=ACCENT,
+                fg_color=ENTRY_BG)
+            self.progress.set(0)
+            self.progress.pack(side="left", fill="x", expand=True)
+            self.progress_pct = self._label(prow2, "0%", 12, "bold", SUB)
+            self.progress_pct.pack(side="left", padx=(8, 0))
+            self.result_label = self._label(aprog, "", 12, "normal", SUB,
+                                            wraplength=560)
+            self.result_label.pack(anchor="w", pady=(3, 0))
 
-        # ----- body: sidebar + center -----
-        body = ctk.CTkFrame(self, fg_color=BG)
-        body.pack(fill="both", expand=True, padx=10, pady=8)
+        if _MOD:
+            body = ctk.CTkFrame(self, fg_color=PANEL2,
+                                border_color=BORDER, border_width=1,
+                                corner_radius=0)
+            body.pack(fill="both", expand=True)
+            side = ctk.CTkFrame(body, fg_color=PANEL, width=148)
+            side.pack(side="left", fill="y")
+            side.pack_propagate(False)
+            self._label(side, "CATEGORIES", 10, "bold", SUB).pack(
+                anchor="w", padx=12, pady=(10, 4))
+            self.mode_buttons = {}
+            for idx, (key, name, desc) in enumerate(MODES, start=1):
+                b = ctk.CTkButton(
+                    side, text={"separate": "音声分離",
+                                "zunda": "歌わせる",
+                                "train": "声モデル学習",
+                                "realtime": "リアルタイム変換"}.get(
+                                    key, name),
+                    height=30, corner_radius=0,
+                    fg_color=PANEL, text_color=TEXT, anchor="w",
+                    font=ctk.CTkFont(size=13, weight="bold"),
+                    command=lambda k=key: self._set_mode(k))
+                b.pack(fill="x")
+                ctk.CTkFrame(side, fg_color=BORDER, height=1).pack(
+                    fill="x")
+                self.mode_buttons[key] = b
+                self.fonts.append((b, 13, "bold"))
+            _set_row = ctk.CTkButton(
+                side, text="設定", height=30, corner_radius=0,
+                fg_color=PANEL, text_color=TEXT, anchor="w",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=self._open_settings)
+            _set_row.pack(fill="x", pady=(10, 0))
+            self.fonts.append((_set_row, 13, "bold"))
+            self.settings_row_btn = _set_row
+            # Suzu: 「最新の出力を再生」は廃止 (2026-12-01)
+            self.multi_btn = ctk.CTkButton(
+                side, text="＋ もう1つ起動", height=24,
+                corner_radius=0, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=1,
+                command=self._launch_another)
+            self.multi_btn.pack(fill="x", padx=8, pady=(4, 0))
+            self.fonts.append((self.multi_btn, 10, "bold"))
+            self._label(side, "最近できたファイル", 11, "bold").pack(
+                anchor="w", padx=12, pady=(14, 2))
+            self.recent_label = self._label(
+                side, "まだありません", 11, "normal", SUB,
+                wraplength=128)
+            self.recent_label.pack(anchor="w", padx=12, pady=(0, 4))
+            self.open_btn = ctk.CTkButton(
+                side, text="出力フォルダを開く", height=24,
+                corner_radius=0, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=1,
+                command=self._open_outdir)
+            self.open_btn.pack(fill="x", padx=12, pady=(0, 8))
+            self.fonts.append((self.open_btn, 11, "bold"))
+            self.preset_card = ctk.CTkFrame(side, fg_color=PANEL,
+                                            corner_radius=0)
+            self.preset_card.pack(fill="x", pady=(6, 0))
+            # Suzu: サイドバーの設定プリセットは不要 (2026-12-01)
+            self.preset_card.pack_forget()
+        else:
+            # ----- body: sidebar + center -----
+            body = ctk.CTkFrame(self, fg_color=BG)
+            body.pack(fill="both", expand=True, padx=10, pady=8)
 
-        side = ctk.CTkFrame(body, fg_color=BG, width=300)
-        side.pack(side="left", fill="y", padx=(0, 6))
-        side.pack_propagate(False)
-        self._label(side, "モードを選ぶ", 16, "bold").pack(
-            anchor="w", pady=(0, 4))
-        self.mode_buttons = {}
-        for idx, (key, name, desc) in enumerate(MODES, start=1):
-            b = ctk.CTkButton(
-                side, text=f"{idx}  {name}\n      {desc}", height=58,
-                corner_radius=14, fg_color=PANEL, border_color=BORDER,
-                border_width=2, text_color=TEXT, anchor="w",
-                font=ctk.CTkFont(size=14, weight="bold"),
-                command=lambda k=key: self._set_mode(k))
-            b.pack(fill="x", pady=3)
-            self.mode_buttons[key] = b
-            self.fonts.append((b, 14, "bold"))
-        rcard = ctk.CTkFrame(side, fg_color=PANEL2, border_color=BORDER,
-                             border_width=2, corner_radius=16)
-        rcard.pack(fill="x", pady=(12, 0))
-        self._label(rcard, "最近できたファイル", 14, "bold").pack(
-            anchor="w", padx=12, pady=(10, 2))
-        self.recent_label = self._label(
-            rcard, "まだありません", 12, "normal", SUB, wraplength=262)
-        self.recent_label.pack(anchor="w", padx=12, pady=(0, 4))
-        self.open_btn = ctk.CTkButton(
-            rcard, text="出力フォルダを開く", height=36, corner_radius=14,
-            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
-            command=self._open_outdir)
-        self.open_btn.pack(fill="x", padx=12, pady=(0, 10))
-        self.fonts.append((self.open_btn, 13, "bold"))
-        self.preset_card = ctk.CTkFrame(side, fg_color=PANEL2,
-                                        border_color=BORDER, border_width=2,
-                                        corner_radius=16)
-        self.preset_card.pack(fill="x", pady=(12, 0))
+            side = ctk.CTkFrame(body, fg_color=BG, width=240 if _MOD else 300)
+            side.pack(side="left", fill="y", padx=(0, 6))
+            side.pack_propagate(False)
+            self._label(side, "モードを選ぶ", 16, "bold").pack(
+                anchor="w", pady=(0, 4))
+            self.mode_buttons = {}
+            for idx, (key, name, desc) in enumerate(MODES, start=1):
+                if _MOD:
+                    b = ctk.CTkButton(
+                        side, text=f"{idx}  {name}", height=32,
+                        corner_radius=4, fg_color=PANEL, border_color=BORDER,
+                        border_width=1, text_color=TEXT, anchor="w",
+                        font=ctk.CTkFont(size=13, weight="bold"),
+                        command=lambda k=key: self._set_mode(k))
+                else:
+                    b = ctk.CTkButton(
+                        side, text=f"{idx}  {name}\n      {desc}", height=58,
+                        corner_radius=14, fg_color=PANEL, border_color=BORDER,
+                        border_width=2, text_color=TEXT, anchor="w",
+                        font=ctk.CTkFont(size=14, weight="bold"),
+                        command=lambda k=key: self._set_mode(k))
+                b.pack(fill="x", pady=3)
+                self.mode_buttons[key] = b
+                self.fonts.append((b, 13 if _MOD else 14, "bold"))
+            rcard = ctk.CTkFrame(side, fg_color=PANEL2, border_color=BORDER,
+                                 border_width=2, corner_radius=_RAD_CARD)
+            rcard.pack(fill="x", pady=(12, 0))
+            self._label(rcard, "最近できたファイル", 14, "bold").pack(
+                anchor="w", padx=12, pady=(10, 2))
+            self.recent_label = self._label(
+                rcard, "まだありません", 12, "normal", SUB, wraplength=262)
+            self.recent_label.pack(anchor="w", padx=12, pady=(0, 4))
+            self.open_btn = ctk.CTkButton(
+                rcard, text="出力フォルダを開く", height=36, corner_radius=14,
+                fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+                command=self._open_outdir)
+            self.open_btn.pack(fill="x", padx=12, pady=(0, 10))
+            self.fonts.append((self.open_btn, 13, "bold"))
+            self.preset_card = ctk.CTkFrame(side, fg_color=PANEL2,
+                                            border_color=BORDER, border_width=2,
+                                            corner_radius=_RAD_CARD)
+            self.preset_card.pack(fill="x", pady=(12, 0))
 
         center = ctk.CTkFrame(body, fg_color=BG)
         center.pack(side="left", fill="both", expand=True)
@@ -1001,13 +1157,14 @@ class App(_Base):
                                        "bold")
         self.step1_label.pack(anchor="w", pady=(0, 4))
         drop = ctk.CTkFrame(center, fg_color=PANEL2, border_color=ACCENT,
-                            border_width=2, corner_radius=16)
+                            border_width=(0 if THEME == "mod" else 2),
+                            corner_radius=16)
         drop.pack(fill="x", pady=(0, 4))
         self.drop_frame = drop
         dtext = ctk.CTkFrame(drop, fg_color=PANEL2)
         dtext.pack(side="left", padx=16, pady=8)
         self._label(dtext, "音楽・動画ファイルを選んでね", 16, "bold").pack(anchor="w")
-        self._label(dtext, "ここにドラッグ＆ドロップでもOK（MP3 / WAV / MP4 など・複数まとめて変換もできます）",
+        self._label(dtext, "ここにドラッグ＆ドロップでもOK（MP3 / WAV / MP4 など）",
                     12, "normal", SUB).pack(anchor="w")
         pick = ctk.CTkButton(drop, text="ファイルを選ぶ", height=46, width=200,
                              fg_color=BLUE, text_color="#FFFFFF",
@@ -1034,64 +1191,67 @@ class App(_Base):
         self.right_col = col_c
 
         # --- 中: カスタム設定 ---
-        panel = ctk.CTkFrame(col_b, fg_color=PANEL2, border_color=BORDER,
-                             border_width=2, corner_radius=24)
-        panel.pack(fill="x")
-        self.custom_panel = panel
-        self._label(panel, "カスタム設定", 17, "bold", ACCENT).pack(anchor="w", padx=14, pady=(10, 2))
+        if THEME == "mod":
+            self._build_custom_mod(col_b)
+        else:
+            panel = ctk.CTkFrame(col_b, fg_color=PANEL2, border_color=BORDER,
+                                 border_width=2, corner_radius=24)
+            panel.pack(fill="x")
+            self.custom_panel = panel
+            self._label(panel, "カスタム設定", 17, "bold", ACCENT).pack(anchor="w", padx=14, pady=(10, 2))
 
-        def _row():
-            f = ctk.CTkFrame(panel, fg_color=PANEL2)
-            f.pack(fill="x", padx=14, pady=3)
-            return f
+            def _row():
+                f = ctk.CTkFrame(panel, fg_color=PANEL2)
+                f.pack(fill="x", padx=14, pady=3)
+                return f
 
-        frow = _row()
-        self._label(frow, "保存形式", 15, "bold").pack(anchor="w", pady=(0, 3))
-        fbtns = ctk.CTkFrame(frow, fg_color=PANEL2)
-        fbtns.pack(fill="x")
-        self.fmt_buttons = {}
-        for fv, fl in (("mp3", "MP3"), ("wav", "WAV"), ("flac", "FLAC")):
-            b = ctk.CTkButton(fbtns, text=fl, width=80, height=36, corner_radius=18,
-                              fg_color="#454545", border_color="#5F5F5F", border_width=2,
-                              command=lambda v=fv: self._set_fmt(v))
-            b.pack(side="left", padx=3)
-            self.fmt_buttons[fv] = b
-            self.fonts.append((b, 14, "bold"))
-        self.fmt_note = self._label(frow, "", 12, "normal", SUB)
-        self.fmt_note.pack(anchor="w", pady=(3, 0))
+            frow = _row()
+            self._label(frow, "保存形式", 15, "bold").pack(anchor="w", pady=(0, 3))
+            fbtns = ctk.CTkFrame(frow, fg_color=PANEL2)
+            fbtns.pack(fill="x")
+            self.fmt_buttons = {}
+            for fv, fl in (("mp3", "MP3"), ("wav", "WAV"), ("flac", "FLAC")):
+                b = ctk.CTkButton(fbtns, text=fl, width=80, height=36, corner_radius=18,
+                                  fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+                                  command=lambda v=fv: self._set_fmt(v))
+                b.pack(side="left", padx=3)
+                self.fmt_buttons[fv] = b
+                self.fonts.append((b, 14, "bold"))
+            self.fmt_note = self._label(frow, "", 12, "normal", SUB)
+            self.fmt_note.pack(anchor="w", pady=(3, 0))
 
-        krow = _row()
-        self._label(krow, "キーの高さ", 15, "bold").pack(anchor="w", pady=(0, 3))
-        kbtns = ctk.CTkFrame(krow, fg_color=PANEL2)
-        kbtns.pack(fill="x")
-        self.key_buttons = {}
-        for kv in (-2, -1, 0, 1, 2):
-            label = "±0" if kv == 0 else f"{kv:+d}"
-            b = ctk.CTkButton(kbtns, text=label, width=56, height=36, corner_radius=18,
-                              fg_color="#454545", border_color="#5F5F5F", border_width=2,
-                              command=lambda v=kv: self._set_key(v))
-            b.pack(side="left", padx=3)
-            self.key_buttons[kv] = b
-            self.fonts.append((b, 14, "bold"))
+            krow = _row()
+            self._label(krow, "キーの高さ", 15, "bold").pack(anchor="w", pady=(0, 3))
+            kbtns = ctk.CTkFrame(krow, fg_color=PANEL2)
+            kbtns.pack(fill="x")
+            self.key_buttons = {}
+            for kv in (-2, -1, 0, 1, 2):
+                label = "±0" if kv == 0 else f"{kv:+d}"
+                b = ctk.CTkButton(kbtns, text=label, width=56, height=36, corner_radius=18,
+                                  fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+                                  command=lambda v=kv: self._set_key(v))
+                b.pack(side="left", padx=3)
+                self.key_buttons[kv] = b
+                self.fonts.append((b, 14, "bold"))
 
-        qrow = _row()
-        self._label(qrow, "分離の精度", 15, "bold").pack(anchor="w", pady=(0, 3))
-        qbtns = ctk.CTkFrame(qrow, fg_color=PANEL2)
-        qbtns.pack(fill="x")
-        self.sep_buttons = {}
-        for qv, ql in SEP_QUALITIES:
-            b = ctk.CTkButton(qbtns, text=ql, width=86, height=36, corner_radius=18,
-                              fg_color="#454545", border_color="#5F5F5F",
-                              border_width=2,
-                              command=lambda v=qv: self._set_sep_quality(v))
-            b.pack(side="left", padx=3)
-            self.sep_buttons[qv] = b
-            self.fonts.append((b, 14, "bold"))
-        self._label(qrow, "高精度は時間がかかります", 12, "normal", SUB).pack(
-            anchor="w", pady=(3, 2))
+            qrow = _row()
+            self._label(qrow, "分離の精度", 15, "bold").pack(anchor="w", pady=(0, 3))
+            qbtns = ctk.CTkFrame(qrow, fg_color=PANEL2)
+            qbtns.pack(fill="x")
+            self.sep_buttons = {}
+            for qv, ql in SEP_QUALITIES:
+                b = ctk.CTkButton(qbtns, text=ql, width=86, height=36, corner_radius=18,
+                                  fg_color=BTN_BG, border_color=BTN_BORDER,
+                                  border_width=2,
+                                  command=lambda v=qv: self._set_sep_quality(v))
+                b.pack(side="left", padx=3)
+                self.sep_buttons[qv] = b
+                self.fonts.append((b, 14, "bold"))
+            self._label(qrow, "高精度は時間がかかります", 12, "normal", SUB).pack(
+                anchor="w", pady=(3, 2))
 
-        # 「終わったら音で知らせる」は v1.6.4 で右上の「⚙ 設定」の
-        # 中へ引っ越した (Suzu の指示)。チップは設定ダイアログ側で作る。
+            # 「終わったら音で知らせる」は v1.6.4 で右上の「⚙ 設定」の
+            # 中へ引っ越した (Suzu の指示)。チップは設定ダイアログ側で作る。
 
         prow = ctk.CTkFrame(self.preset_card, fg_color=PANEL2)
         prow.pack(fill="x", padx=10, pady=(10, 10))
@@ -1118,25 +1278,26 @@ class App(_Base):
         self.preset_buttons = {}
         self.preset_hint = None
 
-        # ずんだもん化の変換元 (声質変換)
-        self.vc_row = ctk.CTkFrame(panel, fg_color=PANEL2)
-        self._label(self.vc_row, "① どっちを変換する？", 15, "bold").pack(
-            anchor="w", padx=14, pady=(3, 3))
-        vcbtns = ctk.CTkFrame(self.vc_row, fg_color=PANEL2)
-        vcbtns.pack(fill="x", padx=14)
-        self.vc_buttons = {}
-        for vv, vl in (("song", "元の曲"), ("own", "自分の歌声")):
-            b = ctk.CTkButton(vcbtns, text=vl, width=170, height=36, corner_radius=18,
-                              fg_color="#454545", border_color="#5F5F5F",
-                              border_width=2,
-                              command=lambda v=vv: self._set_vc_source(v))
-            b.pack(side="left", padx=3)
-            self.vc_buttons[vv] = b
-            self.fonts.append((b, 14, "bold"))
-        self.vc_source_note = self._label(
-            self.vc_row, "曲の中の歌声だけ、選んだ声に変えます",
-            12, "normal", SUB)
-        self.vc_source_note.pack(anchor="w", padx=14, pady=(3, 4))
+        if THEME != "mod":
+            # ずんだもん化の変換元 (声質変換)
+            self.vc_row = ctk.CTkFrame(panel, fg_color=PANEL2)
+            self._label(self.vc_row, "① どっちを変換する？", 15, "bold").pack(
+                anchor="w", padx=14, pady=(3, 3))
+            vcbtns = ctk.CTkFrame(self.vc_row, fg_color=PANEL2)
+            vcbtns.pack(fill="x", padx=14)
+            self.vc_buttons = {}
+            for vv, vl in (("song", "元の曲"), ("own", "自分の歌声")):
+                b = ctk.CTkButton(vcbtns, text=vl, width=170, height=36, corner_radius=18,
+                                  fg_color=BTN_BG, border_color=BTN_BORDER,
+                                  border_width=2,
+                                  command=lambda v=vv: self._set_vc_source(v))
+                b.pack(side="left", padx=3)
+                self.vc_buttons[vv] = b
+                self.fonts.append((b, 14, "bold"))
+            self.vc_source_note = self._label(
+                self.vc_row, "曲の中の歌声だけ、選んだ声に変えます",
+                12, "normal", SUB)
+            self.vc_source_note.pack(anchor="w", padx=14, pady=(3, 4))
 
         # --- 右: 歌詞 (ずんだもん化用) ---
         self.lyrics_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
@@ -1148,20 +1309,20 @@ class App(_Base):
         lrow.pack(fill="x", padx=14, pady=2)
         self.lyrics_load_btn = ctk.CTkButton(
             lrow, text="聞き取った歌詞を読み込む", width=200, height=34, corner_radius=17,
-            fg_color="#454545", border_color="#5F5F5F", border_width=2,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             command=self._load_recognized_lyrics)
         self.lyrics_load_btn.pack(side="left", padx=(0, 4))
         self.fonts.append((self.lyrics_load_btn, 12, "bold"))
         self.lyrics_clear_btn = ctk.CTkButton(
             lrow, text="クリア", width=76, height=34, corner_radius=17,
-            fg_color="#454545", border_color="#5F5F5F", border_width=2,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             command=self._clear_lyrics)
         self.lyrics_clear_btn.pack(side="left", padx=4)
         self.fonts.append((self.lyrics_clear_btn, 12, "bold"))
         self.lyrics_box = ctk.CTkTextbox(self.lyrics_panel, height=92,
                                          corner_radius=16,
-                                         fg_color="#242424",
-                                         border_color="#5F5F5F",
+                                         fg_color=ENTRY_BG,
+                                         border_color=BTN_BORDER,
                                          border_width=2)
         self.lyrics_box.pack(fill="x", padx=14, pady=(2, 4))
         self.fonts.append((self.lyrics_box, 13, "normal"))
@@ -1196,7 +1357,7 @@ class App(_Base):
                        ("rvc", "学習モデル（RVC）")):
             b = ctk.CTkButton(ebtns, text=el, width=168, height=34,
                               corner_radius=17,
-                              fg_color="#454545", border_color="#5F5F5F",
+                              fg_color=BTN_BG, border_color=BTN_BORDER,
                               border_width=2,
                               command=lambda v=ev: self._set_sing_engine(v))
             b.pack(side="left", padx=3)
@@ -1209,10 +1370,10 @@ class App(_Base):
             side="left", padx=(0, 8))
         self.rvc_menu = ctk.CTkOptionMenu(
             self.rvc_row2, values=["（モデルがありません）"], width=232,
-            height=38, corner_radius=18, fg_color="#454545",
-            button_color="#565656", button_hover_color="#5F5F5F",
-            text_color=TEXT, dropdown_fg_color="#454545",
-            dropdown_text_color=TEXT, dropdown_hover_color="#565656",
+            height=38, corner_radius=18, fg_color=BTN_BG,
+            button_color=BORDER, button_hover_color=BTN_BORDER,
+            text_color=TEXT, dropdown_fg_color=BTN_BG,
+            dropdown_text_color=TEXT, dropdown_hover_color=BORDER,
             font=ctk.CTkFont(size=14, weight="bold"),
             dropdown_font=ctk.CTkFont(size=14),
             command=self._on_rvc_menu)
@@ -1220,8 +1381,8 @@ class App(_Base):
         self.fonts.append((self.rvc_menu, 14, "bold"))
         self.rvc_open_btn = ctk.CTkButton(
             self.rvc_row2, text="フォルダを開く", width=104, height=38,
-            corner_radius=19, fg_color="#454545", hover_color="#565656",
-            border_color="#5F5F5F", border_width=2,
+            corner_radius=19, fg_color=BTN_BG, hover_color=BORDER,
+            border_color=BTN_BORDER, border_width=2,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self._open_rvc_model_folder)
         self.rvc_open_btn.pack(side="left", padx=(8, 0))
@@ -1237,10 +1398,10 @@ class App(_Base):
         self.ref_row_frame = refrow
         self.ref_menu = ctk.CTkOptionMenu(
             refrow, values=["ずんだもん"], width=232, height=38,
-            corner_radius=18, fg_color="#454545", button_color="#565656",
-            button_hover_color="#5F5F5F", text_color=TEXT,
-            dropdown_fg_color="#454545", dropdown_text_color=TEXT,
-            dropdown_hover_color="#565656",
+            corner_radius=18, fg_color=BTN_BG, button_color=BORDER,
+            button_hover_color=BTN_BORDER, text_color=TEXT,
+            dropdown_fg_color=BTN_BG, dropdown_text_color=TEXT,
+            dropdown_hover_color=BORDER,
             font=ctk.CTkFont(size=14, weight="bold"),
             dropdown_font=ctk.CTkFont(size=14),
             command=self._on_ref_menu)
@@ -1248,7 +1409,7 @@ class App(_Base):
         self.fonts.append((self.ref_menu, 14, "bold"))
         self.ref_play_btn = ctk.CTkButton(
             refrow, text="▶ 声を試聴", width=132, height=38, corner_radius=18,
-            fg_color="#454545", border_color="#5F5F5F", border_width=2,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             font=ctk.CTkFont(size=14, weight="bold"),
             command=self._play_vc_ref)
         self.ref_play_btn.pack(side="left", padx=(8, 0))
@@ -1258,13 +1419,13 @@ class App(_Base):
         self.ref_add_row = addrow
         self.ref_add_btn = ctk.CTkButton(
             addrow, text="＋ 声を追加する", width=210, height=36, corner_radius=18,
-            fg_color="#454545", border_color="#5F5F5F", border_width=2,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             command=self._add_vc_ref)
         self.ref_add_btn.pack(side="left")
         self.fonts.append((self.ref_add_btn, 13, "bold"))
         self.ref_del_btn = ctk.CTkButton(
             addrow, text="選んでいる声を削除", width=170, height=36, corner_radius=18,
-            fg_color="#454545", border_color="#5F5F5F", border_width=2,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             state="disabled",
             command=self._delete_vc_ref)
         self.ref_del_btn.pack(side="left", padx=(6, 0))
@@ -1275,14 +1436,14 @@ class App(_Base):
             11, "normal", SUB, wraplength=400)
         self.ref_note_label.pack(anchor="w", padx=14, pady=(0, 4))
         trow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
-        trow.pack(fill="x", padx=14, pady=2)
+        trow.pack(fill="x", padx=14, pady=1)
         self.trim_row = trow
         self._label(trow, "自分の歌声の前後の無音を切る", 13, "bold").pack(
             side="left", padx=(0, 8))
         self.trim_buttons = {}
         for tv, tl in ((True, "切る"), (False, "切らない")):
             b = ctk.CTkButton(trow, text=tl, width=76, height=34, corner_radius=17,
-                              fg_color="#454545", border_color="#5F5F5F",
+                              fg_color=BTN_BG, border_color=BTN_BORDER,
                               border_width=2,
                               command=lambda v=tv: self._set_vc_trim(v))
             b.pack(side="left", padx=3)
@@ -1296,7 +1457,7 @@ class App(_Base):
         self.steps_buttons = {}
         for sv, sl in ((15, "速い"), (25, "標準"), (35, "きれい")):
             b = ctk.CTkButton(strow, text=sl, width=76, height=34, corner_radius=17,
-                              fg_color="#454545", border_color="#5F5F5F",
+                              fg_color=BTN_BG, border_color=BTN_BORDER,
                               border_width=2,
                               command=lambda v=sv: self._set_vc_steps(v))
             b.pack(side="left", padx=3)
@@ -1308,7 +1469,7 @@ class App(_Base):
             11, "normal", SUB, wraplength=400)
         self.steps_note.pack(anchor="w", padx=14, pady=(0, 4))
         karow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
-        karow.pack(fill="x", padx=10, pady=2)
+        karow.pack(fill="x", padx=10, pady=1)
         self.keyauto_row = karow
         self._label(karow, "キーを声に自動で合わせる", 13, "bold").pack(
             side="left", padx=(0, 6))
@@ -1316,21 +1477,21 @@ class App(_Base):
         for kv, kl in ((True, "合わせる"), (False, "合わせない")):
             b = ctk.CTkButton(karow, text=kl, width=88, height=34,
                               corner_radius=17,
-                              fg_color="#454545", border_color="#5F5F5F",
+                              fg_color=BTN_BG, border_color=BTN_BORDER,
                               border_width=2,
                               command=lambda v=kv: self._set_vc_keyauto(v))
             b.pack(side="left", padx=3)
             self.keyauto_buttons[kv] = b
             self.fonts.append((b, 13, "bold"))
         clrow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
-        clrow.pack(fill="x", padx=10, pady=2)
+        clrow.pack(fill="x", padx=10, pady=1)
         self._label(clrow, "録音をきれいにしてから変換", 13, "bold").pack(
             side="left", padx=(0, 6))
         self.clean_buttons = {}
         for cv2, cl2 in ((True, "する"), (False, "しない")):
             b = ctk.CTkButton(clrow, text=cl2, width=88, height=34,
                               corner_radius=17,
-                              fg_color="#454545", border_color="#5F5F5F",
+                              fg_color=BTN_BG, border_color=BTN_BORDER,
                               border_width=2,
                               command=lambda v=cv2: self._set_vc_clean(v))
             b.pack(side="left", padx=3)
@@ -1350,7 +1511,7 @@ class App(_Base):
                            ("high", "高精度（少し遅い）", 168)):
             b = ctk.CTkButton(wrow, text=wl, width=ww, height=34,
                               corner_radius=17,
-                              fg_color="#454545", border_color="#5F5F5F",
+                              fg_color=BTN_BG, border_color=BTN_BORDER,
                               border_width=2,
                               command=lambda v=wv: self._set_whisper(v))
             b.pack(side="left", padx=3)
@@ -1367,16 +1528,16 @@ class App(_Base):
         self.vc_preview_btn = ctk.CTkButton(
             vcbtn_row, text="▶ 冒頭30秒だけ試す", width=210,
             height=42, fg_color=BLUE, text_color="#FFFFFF",
-            hover_color="#6395C9", corner_radius=20,
+            hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._vc_preview)
         self.vc_preview_btn.pack(side="left")
         self.fonts.append((self.vc_preview_btn, 15, "bold"))
         self.compare_btn = ctk.CTkButton(
             vcbtn_row, text="声を聴き比べ", width=170,
-            height=42, fg_color="#454545", text_color=TEXT,
-            border_color="#5F5F5F", border_width=2,
-            hover_color="#565656", corner_radius=20,
+            height=42, fg_color=BTN_BG, text_color=TEXT,
+            border_color=BTN_BORDER, border_width=2,
+            hover_color=BORDER, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._open_compare)
         self.compare_btn.pack(side="left", padx=(8, 0))
@@ -1394,10 +1555,10 @@ class App(_Base):
         self.tts_panel.pack(fill="x", padx=14, pady=(2, 8))
         self._label(self.tts_panel, "テキスト読み上げ", 15, "bold").pack(
             anchor="w", pady=(0, 2))
-        self.tts_box = ctk.CTkTextbox(self.tts_panel, height=56,
+        self.tts_box = ctk.CTkTextbox(self.tts_panel, height=40,
                                       corner_radius=16,
-                                      fg_color="#242424",
-                                      border_color="#5F5F5F",
+                                      fg_color=ENTRY_BG,
+                                      border_color=BTN_BORDER,
                                       border_width=2)
         self.tts_box.pack(fill="x", pady=(0, 6))
         self.fonts.append((self.tts_box, 13, "normal"))
@@ -1408,7 +1569,7 @@ class App(_Base):
         self.tts_btn = ctk.CTkButton(
             tts_btn_row, text="▶ 読み上げる", width=210,
             height=42, fg_color=BLUE, text_color="#FFFFFF",
-            hover_color="#6395C9", corner_radius=20,
+            hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._start_tts)
         self.tts_btn.pack(side="left")
@@ -1435,12 +1596,12 @@ class App(_Base):
         prow.pack(fill="x", padx=14, pady=(8, 12))
         self.preview_btn = ctk.CTkButton(
             prow, text="▶ 試聴", width=110, height=44, fg_color=BLUE,
-            text_color="#FFFFFF", hover_color="#6395C9", corner_radius=20,
+            text_color="#FFFFFF", hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._preview)
         self.preview_btn.pack(side="left", padx=(0, 4))
         self.stop_btn = ctk.CTkButton(
-            prow, text="⏹ 停止", width=88, height=44, corner_radius=20, fg_color="#454545",
-            border_color="#5F5F5F", border_width=2, command=self._stop_sound)
+            prow, text="⏹ 停止", width=88, height=44, corner_radius=20, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=2, command=self._stop_sound)
         self.stop_btn.pack(side="left", padx=(0, 4))
         self.finalize_btn = ctk.CTkButton(
             prow, text="この設定で出力", width=140, height=44, corner_radius=20, fg_color=GREEN,
@@ -1465,7 +1626,7 @@ class App(_Base):
         self.vocal_slider = ctk.CTkSlider(
             vrow, from_=0, to=100, number_of_steps=100,
             corner_radius=8, progress_color=ACCENT, button_color=ACCENT,
-            button_hover_color="#6395C9",
+            button_hover_color=HOVER_BLUE,
             command=lambda v: (self.vocal_val.configure(
                 text=f"{int(float(v))}%"), self._schedule_mix()))
         self.vocal_slider.set(100)
@@ -1478,7 +1639,7 @@ class App(_Base):
         self.accomp_slider = ctk.CTkSlider(
             arow, from_=0, to=100, number_of_steps=100,
             corner_radius=8, progress_color=ACCENT, button_color=ACCENT,
-            button_hover_color="#6395C9",
+            button_hover_color=HOVER_BLUE,
             command=lambda v: (self.accomp_val.configure(
                 text=f"{int(float(v))}%"), self._schedule_mix()))
         self.accomp_slider.set(100)
@@ -1487,7 +1648,7 @@ class App(_Base):
         mrow.pack(fill="x", padx=14, pady=(8, 12))
         self.mix_play_btn = ctk.CTkButton(
             mrow, text="▶ ミックスを聴く", width=160, height=44, fg_color=BLUE,
-            text_color="#FFFFFF", hover_color="#6395C9", corner_radius=20,
+            text_color="#FFFFFF", hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._mix_preview)
         self.mix_play_btn.pack(side="left", padx=(0, 6))
         self.mix_save_btn = ctk.CTkButton(
@@ -1500,252 +1661,1006 @@ class App(_Base):
         # 最初は隠す (分離完了で表示)
 
         # --- 右: モデル学習 (学習モードのときだけ出す) ---
-        self.train_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
-                                        border_color=BORDER,
-                                        border_width=2, corner_radius=24)
-        self._label(self.train_panel, "声のモデルを学習する", 17,
-                    "bold").pack(anchor="w", padx=14, pady=(12, 2))
-        self._label(
-            self.train_panel,
-            "上で選んだファイル（歌声でも会話でもOK）を素材にして、その声の学習モデルを作ります。学習には時間がかかります（10分の素材で30分くらい）。できたモデルは「声を変えて歌わせる」で選べるようになります。",
-            12, "normal", SUB, wraplength=400).pack(
-            anchor="w", padx=14, pady=(0, 6))
-        nrow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
-        nrow.pack(fill="x", padx=14, pady=2)
-        self._label(nrow, "モデルの名前（英数字）", 13, "bold").pack(
-            anchor="w", pady=(0, 3))
-        self.train_name_entry = ctk.CTkEntry(
-            nrow, height=38, corner_radius=16, fg_color="#242424",
-            border_color="#5F5F5F", border_width=2,
-            placeholder_text="例: myvoice1")
-        self.train_name_entry.pack(fill="x")
-        self.fonts.append((self.train_name_entry, 14, "normal"))
-        grow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
-        grow.pack(fill="x", padx=14, pady=2)
-        self._label(grow, "素材の声はどっち？", 13, "bold").pack(
-            anchor="w", pady=(0, 3))
-        gbtns = ctk.CTkFrame(grow, fg_color=PANEL2)
-        gbtns.pack(fill="x")
-        self.train_gender_buttons = {}
-        for gv, gl in (("female", "女性"), ("male", "男性")):
-            b = ctk.CTkButton(gbtns, text=gl, width=110, height=36,
-                              corner_radius=18,
-                              fg_color="#454545", border_color="#5F5F5F",
-                              border_width=2,
-                              command=lambda v=gv: self._set_train_gender(v))
-            b.pack(side="left", padx=3)
-            self.train_gender_buttons[gv] = b
-            self.fonts.append((b, 14, "bold"))
-        lrow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
-        lrow.pack(fill="x", padx=14, pady=2)
-        self._label(lrow, "学習の長さ", 13, "bold").pack(
-            anchor="w", pady=(0, 3))
-        lbtns = ctk.CTkFrame(lrow, fg_color=PANEL2)
-        lbtns.pack(fill="x")
-        self.train_epochs_buttons = {}
-        for ev, el in ((100, "速い"), (150, "標準")):
-            b = ctk.CTkButton(lbtns, text=el, width=110, height=36,
-                              corner_radius=18,
-                              fg_color="#454545", border_color="#5F5F5F",
-                              border_width=2,
-                              command=lambda v=ev: self._set_train_epochs(v))
-            b.pack(side="left", padx=3)
-            self.train_epochs_buttons[ev] = b
-            self.fonts.append((b, 14, "bold"))
-        self.train_note = self._label(
-            self.train_panel, "", 11, "normal", SUB, wraplength=400)
-        self.train_note.pack(anchor="w", padx=14, pady=(6, 0))
-        self.train_check_label = self._label(
-            self.train_panel, "", 11, "normal", SUB, wraplength=400)
-        self.train_check_label.pack(anchor="w", padx=14, pady=(2, 12))
+        if THEME == "mod":
+            self._build_train_mod(col_c)
+        else:
+            self.train_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
+                                            border_color=BORDER,
+                                            border_width=2, corner_radius=24)
+            self._label(self.train_panel, "声のモデルを学習する", 17,
+                        "bold").pack(anchor="w", padx=14, pady=(12, 2))
+            self._label(
+                self.train_panel,
+                "上で選んだファイル（歌声でも会話でもOK）を素材にして、その声の学習モデルを作ります。学習には時間がかかります（10分の素材で30分くらい）。できたモデルは「声を変えて歌わせる」で選べるようになります。",
+                12, "normal", SUB, wraplength=400).pack(
+                anchor="w", padx=14, pady=(0, 6))
+            nrow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
+            nrow.pack(fill="x", padx=14, pady=2)
+            self._label(nrow, "モデルの名前（英数字）", 13, "bold").pack(
+                anchor="w", pady=(0, 3))
+            self.train_name_entry = ctk.CTkEntry(
+                nrow, height=38, corner_radius=16, fg_color=ENTRY_BG,
+                border_color=BTN_BORDER, border_width=2,
+                placeholder_text="例: myvoice1")
+            self.train_name_entry.pack(fill="x")
+            self.fonts.append((self.train_name_entry, 14, "normal"))
+            grow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
+            grow.pack(fill="x", padx=14, pady=2)
+            self._label(grow, "素材の声はどっち？", 13, "bold").pack(
+                anchor="w", pady=(0, 3))
+            gbtns = ctk.CTkFrame(grow, fg_color=PANEL2)
+            gbtns.pack(fill="x")
+            self.train_gender_buttons = {}
+            for gv, gl in (("female", "女性"), ("male", "男性")):
+                b = ctk.CTkButton(gbtns, text=gl, width=110, height=36,
+                                  corner_radius=18,
+                                  fg_color=BTN_BG, border_color=BTN_BORDER,
+                                  border_width=2,
+                                  command=lambda v=gv: self._set_train_gender(v))
+                b.pack(side="left", padx=3)
+                self.train_gender_buttons[gv] = b
+                self.fonts.append((b, 14, "bold"))
+            lrow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
+            lrow.pack(fill="x", padx=14, pady=2)
+            self._label(lrow, "学習の長さ", 13, "bold").pack(
+                anchor="w", pady=(0, 3))
+            lbtns = ctk.CTkFrame(lrow, fg_color=PANEL2)
+            lbtns.pack(fill="x")
+            self.train_epochs_buttons = {}
+            for ev, el in ((100, "速い"), (150, "標準")):
+                b = ctk.CTkButton(lbtns, text=el, width=110, height=36,
+                                  corner_radius=18,
+                                  fg_color=BTN_BG, border_color=BTN_BORDER,
+                                  border_width=2,
+                                  command=lambda v=ev: self._set_train_epochs(v))
+                b.pack(side="left", padx=3)
+                self.train_epochs_buttons[ev] = b
+                self.fonts.append((b, 14, "bold"))
+            self.train_note = self._label(
+                self.train_panel, "", 11, "normal", SUB, wraplength=400)
+            self.train_note.pack(anchor="w", padx=14, pady=(6, 0))
+            self.train_check_label = self._label(
+                self.train_panel, "", 11, "normal", SUB, wraplength=400)
+            self.train_check_label.pack(anchor="w", padx=14, pady=(2, 12))
 
         # --- 右: リアルタイム変換 (v1.6.4、リアルタイム変換モード時) ---
-        self.rt_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
-                                     border_color=BORDER,
-                                     border_width=2, corner_radius=24)
-        self._label(self.rt_panel, "リアルタイム変換", 17,
-                    "bold").pack(anchor="w", padx=14, pady=(12, 2))
+        if THEME == "mod":
+            self._build_rt_mod(col_c)
+            self._build_settings_panel(col_c)
+        else:
+            self.rt_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
+                                         border_color=BORDER,
+                                         border_width=2, corner_radius=24)
+            self._label(self.rt_panel, "リアルタイム変換", 17,
+                        "bold").pack(anchor="w", padx=14, pady=(12, 2))
+            self._label(
+                self.rt_panel,
+                "マイクの声を、選んだモデルにその場で変換して出力デバイスへ流します。Discordで使うときは、出力に「CABLE Input」を選んで、Discord側のマイクを「CABLE Output」にしてね。",
+                12, "normal", SUB, wraplength=880).pack(
+                anchor="w", padx=14, pady=(0, 6))
+
+            # v1.6.5 UI見直し: パネル内を2列にして縦の長さを半分にする
+            # (左=デバイス系、右=スライダー系、下段=状態と開始ボタン)
+            rt_cols = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
+            # padx を空けないと内側の列が外枠のボーダー (縦ライン) に
+            # かぶって消してしまう (2026-11-30 Suzu 指摘)
+            rt_cols.pack(fill="x", padx=6)
+            rt_left = ctk.CTkFrame(rt_cols, fg_color=PANEL2, width=480)
+            rt_left.pack(side="left", fill="y")
+            rt_left.pack_propagate(False)
+            rt_right = ctk.CTkFrame(rt_cols, fg_color=PANEL2)
+            rt_right.pack(side="left", fill="both", expand=True)
+
+            def _rt_row(title, parent=None):
+                f = ctk.CTkFrame(parent or self.rt_panel, fg_color=PANEL2)
+                f.pack(fill="x", padx=14, pady=2)
+                self._label(f, title, 13, "bold").pack(anchor="w",
+                                                       pady=(0, 3))
+                return f
+
+            mrow = _rt_row("声のモデル", rt_left)
+            mline = ctk.CTkFrame(mrow, fg_color=PANEL2)
+            mline.pack(fill="x")
+            _rt_displays = [m["display"] for m in self.rvc_models]
+            self.rt_model_menu = ctk.CTkOptionMenu(
+                mline, values=_rt_displays or ["（モデルがありません）"],
+                width=300, height=36,
+                corner_radius=16, fg_color=ENTRY_BG, button_color=BTN_BG,
+                command=self._rt_set_model)
+            self.rt_model_menu.pack(side="left")
+            _cur = next((m["display"] for m in self.rvc_models
+                         if m["name"] == self.rt_model), None)
+            if _cur:
+                self.rt_model_menu.set(_cur)
+            self.fonts.append((self.rt_model_menu, 13, "normal"))
+            self.rt_folder_btn = ctk.CTkButton(
+                mline, text="フォルダを開く", width=110, height=36,
+                corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=2, command=self._rt_open_model_folder)
+            self.rt_folder_btn.pack(side="left", padx=(8, 0))
+            self.fonts.append((self.rt_folder_btn, 12, "bold"))
+
+            drow = _rt_row("マイク（入力デバイス）", rt_left)
+            self.rt_in_menu = ctk.CTkOptionMenu(
+                drow, values=["（読み込み中…）"], width=380, height=36,
+                corner_radius=16, fg_color=ENTRY_BG, button_color=BTN_BG,
+                command=lambda v: self._rt_set_dev("in", v))
+            self.rt_in_menu.pack(fill="x")
+            self.fonts.append((self.rt_in_menu, 12, "normal"))
+            orow = _rt_row("出力デバイス", rt_left)
+            self.rt_out_menu = ctk.CTkOptionMenu(
+                orow, values=["（読み込み中…）"], width=380, height=36,
+                corner_radius=16, fg_color=ENTRY_BG, button_color=BTN_BG,
+                command=lambda v: self._rt_set_dev("out", v))
+            self.rt_out_menu.pack(fill="x")
+            self.fonts.append((self.rt_out_menu, 12, "normal"))
+            monrow = _rt_row("モニター（自分の耳で聞く出力・任意）", rt_left)
+            mrow2 = ctk.CTkFrame(monrow, fg_color=PANEL2)
+            mrow2.pack(fill="x")
+            self.rt_mon_menu = ctk.CTkOptionMenu(
+                mrow2, values=["なし"], width=270, height=36,
+                corner_radius=16, fg_color=ENTRY_BG, button_color=BTN_BG,
+                command=lambda v: self._rt_set_dev("mon", v))
+            self.rt_mon_menu.pack(side="left")
+            self.fonts.append((self.rt_mon_menu, 12, "normal"))
+            self.rt_dev_btn = ctk.CTkButton(
+                mrow2, text="デバイス更新", width=110, height=36,
+                corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=2, command=self._rt_refresh_devices)
+            self.rt_dev_btn.pack(side="left", padx=(8, 0))
+            self.fonts.append((self.rt_dev_btn, 12, "bold"))
+
+            lrow = _rt_row("入力レベル", rt_left)
+            lline = ctk.CTkFrame(lrow, fg_color=PANEL2)
+            lline.pack(fill="x")
+            self.rt_level_bar = ctk.CTkProgressBar(
+                lline, width=280, height=10, corner_radius=5,
+                progress_color=ACCENT, fg_color=ENTRY_BG)
+            self.rt_level_bar.set(0)
+            self.rt_level_bar.pack(side="left")
+            self.rt_level_label = self._label(lline, "--- dB", 12, "bold")
+            self.rt_level_label.pack(side="left", padx=(10, 0))
+
+            def _rt_slider(title, from_, to, steps, val, cmd, fmt):
+                f = _rt_row(title, rt_right)
+                line = ctk.CTkFrame(f, fg_color=PANEL2)
+                line.pack(fill="x")
+                s = ctk.CTkSlider(line, from_=from_, to=to,
+                                  number_of_steps=steps, width=280,
+                                  progress_color=ACCENT, button_color=ACCENT,
+                                  command=cmd)
+                s.set(val)
+                s.pack(side="left")
+                lab = self._label(line, fmt(val), 13, "bold")
+                lab.pack(side="left", padx=(10, 0))
+                return s, lab
+
+            self.rt_pitch_slider, self.rt_pitch_label = _rt_slider(
+                "ピッチ（声の高さ）", -12, 12, 24, self.rt_pitch,
+                self._rt_set_pitch, lambda v: f"{int(round(v)):+d}")
+            self.rt_index_slider, self.rt_index_label = _rt_slider(
+                "Index率（モデルの声の濃さ）", 0, 1, 20, self.rt_index_rate,
+                self._rt_set_index_rate, lambda v: f"{float(v):.2f}")
+            self.rt_protect_slider, self.rt_protect_label = _rt_slider(
+                "Protect（子音の保護・小さいほど変換が強い）", 0, 0.5, 50,
+                self.rt_protect, self._rt_set_protect,
+                lambda v: f"{float(v):.2f}")
+            self.rt_gate_slider, self.rt_gate_label = _rt_slider(
+                "ノイズゲート（小さい音を変換しない）", -60, -20, 40,
+                self.rt_gate, self._rt_set_gate,
+                lambda v: f"{int(round(v))} dB")
+
+            brow = _rt_row("ブロック長（小さいほど遅延が小さい）", rt_right)
+            bbtns = ctk.CTkFrame(brow, fg_color=PANEL2)
+            bbtns.pack(fill="x")
+            self.rt_block_buttons = {}
+            for bv, bl in ((0.15, "速い"), (0.25, "標準"), (0.4, "安定")):
+                b = ctk.CTkButton(bbtns, text=bl, width=110, height=36,
+                                  corner_radius=18, fg_color=BTN_BG,
+                                  border_color=BTN_BORDER, border_width=2,
+                                  command=lambda v=bv: self._rt_set_block(v))
+                b.pack(side="left", padx=3)
+                self.rt_block_buttons[bv] = b
+                self.fonts.append((b, 14, "bold"))
+            self._rt_set_block(self.rt_block)
+
+            drow2 = _rt_row("処理デバイス（変更は次回の変換開始から）", rt_right)
+            dbtns = ctk.CTkFrame(drow2, fg_color=PANEL2)
+            dbtns.pack(fill="x")
+            self.rt_device_buttons = {}
+            for dv, dl in (("cuda", "GPU（速い）"), ("cpu", "CPU")):
+                b = ctk.CTkButton(dbtns, text=dl, width=110, height=36,
+                                  corner_radius=18, fg_color=BTN_BG,
+                                  border_color=BTN_BORDER, border_width=2,
+                                  command=lambda v=dv: self._rt_set_device(v))
+                b.pack(side="left", padx=3)
+                self.rt_device_buttons[dv] = b
+                self.fonts.append((b, 14, "bold"))
+            self._rt_set_device(self.process_device)
+            self._rt_apply_profile()
+
+            byrow = _rt_row("声の出し方（変換中でも切替できます）", rt_right)
+            self.rt_bypass_btn = ctk.CTkButton(
+                byrow, text="素の声に切替（変換しない）", width=300,
+                height=36, corner_radius=16, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=2,
+                command=self._rt_toggle_bypass, state="disabled")
+            self.rt_bypass_btn.pack(anchor="w")
+            self.fonts.append((self.rt_bypass_btn, 12, "bold"))
+
+            prow = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
+            prow.pack(fill="x", padx=14, pady=(6, 0))
+            self._label(prow, "ボイスプリセット", 13, "bold").pack(
+                side="left")
+            self.rt_preset_btns = ctk.CTkFrame(prow, fg_color=PANEL2)
+            self.rt_preset_btns.pack(side="left", padx=(10, 0))
+            self.rt_preset_save_btn = ctk.CTkButton(
+                prow, text="＋ 今の設定を保存", width=150, height=32,
+                corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=2, command=self._rt_preset_save)
+            self.rt_preset_save_btn.pack(side="right")
+            self.fonts.append((self.rt_preset_save_btn, 12, "bold"))
+            self.rt_preset_manage_btn = ctk.CTkButton(
+                prow, text="管理", width=70, height=32,
+                corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=2, command=self._rt_presets_manage)
+            self.rt_preset_manage_btn.pack(side="right", padx=(0, 8))
+            self.fonts.append((self.rt_preset_manage_btn, 12, "bold"))
+            self._rt_preset_refresh_btns()
+
+            self.rt_status_label = self._label(
+                self.rt_panel, "待機中", 13, "bold", SUB, wraplength=880)
+            self.rt_status_label.pack(anchor="w", padx=14, pady=(8, 2))
+            self.rt_note = self._label(
+                self.rt_panel, "", 11, "normal", SUB, wraplength=880)
+            self.rt_note.pack(anchor="w", padx=14, pady=(0, 12))
+
+    def _mod_compactify(self):
+        """既存パネル群を一括でフラット＆高密度化する (MOD移行)。
+        RTパネルは専用ビルダーで作り込み済みなので対象外。"""
+        def walk(w):
+            for child in w.winfo_children():
+                if getattr(self, "rt_panel", None) is child:
+                    continue
+                try:
+                    if isinstance(child, ctk.CTkButton):
+                        child.configure(corner_radius=0,
+                                        border_width=1)
+                        if child.cget("height") > 26:
+                            child.configure(height=26)
+                    elif isinstance(child, ctk.CTkOptionMenu):
+                        child.configure(corner_radius=0)
+                        if child.cget("height") > 26:
+                            child.configure(height=26)
+                    elif isinstance(child, (ctk.CTkEntry,
+                                            ctk.CTkTextbox,
+                                            ctk.CTkCheckBox,
+                                            ctk.CTkRadioButton)):
+                        child.configure(corner_radius=0)
+                    elif isinstance(child, ctk.CTkSlider):
+                        child.configure(height=10)
+                    elif isinstance(child, ctk.CTkProgressBar):
+                        child.configure(corner_radius=0)
+                    elif isinstance(child, ctk.CTkFrame):
+                        child.configure(corner_radius=0)
+                except Exception:
+                    pass
+                try:
+                    info = child.pack_info()
+                    if info:
+                        kw = {}
+                        for k in ("pady", "padx"):
+                            v = info.get(k)
+                            if isinstance(v, tuple):
+                                kw[k] = (min(v[0], 3), min(v[1], 3))
+                            elif isinstance(v, int) and v > 3:
+                                kw[k] = 3
+                        if kw:
+                            child.pack_configure(**kw)
+                except Exception:
+                    pass
+                walk(child)
+        for root in (self.center_col_b, self.right_col,
+                     self.drop_frame):
+            try:
+                walk(root)
+            except Exception:
+                pass
+
+    def _mod_portrait(self):
+        """ファイル系モードも縦長に: 左列 (カスタム設定) を上積みに
+        できるよう伝播を有効化し、ラベルの折り返し幅を合わせる。"""
+        try:
+            self.center_col_b.pack_propagate(True)
+            self.center_col_b.configure(width=10)
+        except Exception:
+            pass
+
+        def wrap_fix(w):
+            for child in w.winfo_children():
+                try:
+                    if isinstance(child, ctk.CTkLabel):
+                        wl = child.cget("wraplength")
+                        if wl and int(wl) > 430:
+                            child.configure(wraplength=430)
+                except Exception:
+                    pass
+                wrap_fix(child)
+        for root in (self.center_col_b, self.right_col):
+            try:
+                wrap_fix(root)
+            except Exception:
+                pass
+
+    # ---------- MOD 枠なし窓の操作 ----------
+    _DRAG_BLOCK = ()
+
+    def _mod_drag_maybe(self, e):
+        """空白部分のクリックならウィンドウ移動を開始する。
+        ボタン/スライダー等の操作部品の上では開始しない。"""
+        try:
+            import customtkinter as _ctk
+            blocked = (_ctk.CTkButton, _ctk.CTkSlider,
+                       _ctk.CTkEntry, _ctk.CTkOptionMenu,
+                       _ctk.CTkCheckBox, _ctk.CTkRadioButton,
+                       _ctk.CTkSwitch, _ctk.CTkTextbox,
+                       _ctk.CTkSegmentedButton)
+            w = e.widget
+            depth = 0
+            while w is not None and depth < 8:
+                if isinstance(w, blocked):
+                    return
+                if w is getattr(self, "drop_frame", None):
+                    return
+                w = getattr(w, "master", None)
+                depth += 1
+            self._blank_drag = True
+            self._mod_drag_start(e)
+        except Exception:
+            pass
+
+    def _mod_drag_motion(self, e):
+        if getattr(self, "_blank_drag", False):
+            self._mod_drag_move(e)
+
+    def _mod_drag_end(self, e):
+        self._blank_drag = False
+
+    def _mod_drag_start(self, e):
+        try:
+            self._drag_dx = e.x_root - self.winfo_x()
+            self._drag_dy = e.y_root - self.winfo_y()
+        except Exception:
+            self._drag_dx = self._drag_dy = 0
+
+    def _mod_drag_move(self, e):
+        try:
+            self.geometry(
+                f"+{e.x_root - self._drag_dx}"
+                f"+{e.y_root - self._drag_dy}")
+        except Exception:
+            pass
+
+    def _toggle_menu_visible(self):
+        """ホットキーでウィンドウの表示/非表示を切り替える。"""
+        try:
+            if self.winfo_viewable():
+                self.withdraw()
+            else:
+                self.deiconify()
+                self.lift()
+                self.focus_force()
+        except Exception:
+            pass
+
+    def _mod_minimize(self):
+        try:
+            self.overrideredirect(False)
+            self.iconify()
+            self.after(300, lambda: self.bind(
+                "<Map>", self._mod_on_restore))
+        except Exception:
+            pass
+
+    def _mod_on_restore(self, event=None):
+        try:
+            self.unbind("<Map>")
+            self.overrideredirect(True)
+        except Exception:
+            pass
+
+    def _build_mod_header(self):
+        """MODテーマ用タイトル帯 (モックアップv2準拠)。"""
+        strip = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0,
+                             height=34)
+        strip.pack(fill="x")
+        strip.pack_propagate(False)
+        _title_lbl = self._label(strip, "VOXFORGE", 16, "bold")
+        _title_lbl.pack(side="left", padx=(12, 0), pady=6)
+        self._label(strip, f"v{APP_VERSION}", 10, "normal",
+                    SUB).pack(side="left", padx=(8, 0), pady=(16, 0))
+        _x_btn = ctk.CTkButton(
+            strip, text="✕", width=30, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._on_close)
+        _x_btn.pack(side="right", padx=(0, 8), pady=6)
+        self.fonts.append((_x_btn, 11, "bold"))
+        _min_btn = ctk.CTkButton(
+            strip, text="－", width=30, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._mod_minimize)
+        _min_btn.pack(side="right", padx=(0, 4), pady=6)
+        self.fonts.append((_min_btn, 11, "bold"))
+        self.env_status_labels = {}
+        _st_color = {"done": GREEN, "partial": STATUS_ORANGE,
+                     "none": STATUS_RED}
+        _st_short = {"engine": "分離", "seedvc": "キャラ歌唱",
+                     "rvc": "RVC"}
+        for g in reversed(SETUP_GROUPS):
+            key = g["key"]
+            try:
+                st = _setup_group_state(g)
+            except Exception:
+                st = "none"
+            lbl = self._label(strip, "● " + _st_short.get(key, key),
+                              11, "bold", _st_color[st])
+            lbl.pack(side="right", padx=(0, 6), pady=8)
+            self.env_status_labels[key] = lbl
+        for _w in (strip, _title_lbl):
+            _w.bind("<Button-1>", self._mod_drag_start)
+            _w.bind("<B1-Motion>", self._mod_drag_move)
+
+    def _build_mod_footer(self):
+        """MODテーマ用フッター (開始ボタン + ログ帯)。"""
+        foot = ctk.CTkFrame(self, fg_color=PANEL, corner_radius=0)
+        foot.pack(side="bottom", fill="x")
+        srow = ctk.CTkFrame(foot, fg_color=PANEL)
+        srow.pack(fill="x", padx=10, pady=(4, 0))
+        self.start_btn = ctk.CTkButton(
+            srow, text="変換スタート", height=28, corner_radius=0,
+            fg_color=ACCENT, hover_color=HOVER_BLUE,
+            text_color="#FFFFFF",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            command=self._start)
+        self.start_btn.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.start_btn, 15, "bold"))
+        self.cancel_btn = ctk.CTkButton(
+            srow, text="変換をやめる", width=100, height=28,
+            corner_radius=0, fg_color="#4A3333",
+            border_color="#C04545", border_width=1,
+            state="disabled", command=self._cancel_job)
+        self.cancel_btn.pack(side="left", padx=(8, 0))
+        self.fonts.append((self.cancel_btn, 12, "bold"))
+        lrow = ctk.CTkFrame(foot, fg_color=PANEL)
+        lrow.pack(fill="x", padx=10, pady=(3, 0))
+        self.status_label = self._label(lrow, "待機中", 12, "bold",
+                                        ACCENT)
+        self.status_label.pack(side="left")
+        self.retry_btn = ctk.CTkButton(
+            lrow, text="もう一度試す", width=104, height=24,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._retry)
+        self.retry_btn.pack(side="right", padx=(6, 0))
+        self.retry_btn.pack_forget()
+        self.fonts.append((self.retry_btn, 11, "bold"))
+        self.time_label = self._label(lrow, "", 11, "normal", SUB)
+        self.time_label.pack(side="right")
+        self.progress_pct = self._label(lrow, "0%", 11, "bold",
+                                        SUB)
+        self.progress_pct.pack(side="right", padx=(8, 0))
+        self.progress = ctk.CTkProgressBar(
+            foot, height=6, corner_radius=0, progress_color=ACCENT,
+            fg_color=ENTRY_BG)
+        self.progress.set(0)
+        self.progress.pack(fill="x", padx=10, pady=(2, 0))
+        prow = ctk.CTkFrame(foot, fg_color=PANEL)
+        self.result_row = prow
+        self.result_label = self._label(prow, "", 11, "normal", SUB,
+                                        wraplength=540)
+        self.result_label.pack(side="left")
+        # prow (結果の行) は、結果テキストが入った時だけ
+        # DONE ハンドラ側のフックで pack される
+
+    def _mod_list_helpers(self, P):
+        """MODリスト行パネル用の小さな部品セット。"""
+        def hair():
+            ctk.CTkFrame(P, fg_color=BORDER, height=1).pack(
+                fill="x", padx=8, pady=2)
+
+        def row(label):
+            f = ctk.CTkFrame(P, fg_color=PANEL)
+            f.pack(fill="x", padx=10, pady=2)
+            self._label(f, label, 12, "bold").pack(side="left")
+            r = ctk.CTkFrame(f, fg_color=PANEL)
+            r.pack(side="right")
+            return r
+
+        def chips(parent, items, cmd, w=64):
+            btns = {}
+            for v, t in items:
+                b = ctk.CTkButton(
+                    parent, text=t, width=w, height=22,
+                    corner_radius=0, fg_color=BTN_BG,
+                    border_color=BTN_BORDER, border_width=1,
+                    command=lambda vv=v: cmd(vv))
+                b.pack(side="left", padx=2)
+                btns[v] = b
+                self.fonts.append((b, 11, "bold"))
+            return btns
+
+        return hair, row, chips
+
+    def _build_custom_mod(self, col_b):
+        """MOD用カスタム設定: RTと同じリスト行形式。"""
+        P = ctk.CTkFrame(col_b, fg_color=PANEL, corner_radius=0,
+                         border_color=BORDER, border_width=1)
+        P.pack(fill="x")
+        self.custom_panel = P
+        hair, row, chips = self._mod_list_helpers(P)
+        self._label(P, "カスタム設定", 13, "bold",
+                    ACCENT).pack(anchor="w", padx=10, pady=(6, 2))
+        hair()
+        r = row("保存形式")
+        self.fmt_buttons = chips(
+            r, (("mp3", "MP3"), ("wav", "WAV"),
+                ("flac", "FLAC")), self._set_fmt, w=58)
+        self.fmt_note = self._label(P, "", 10, "normal", SUB,
+                                    wraplength=420)
+        self.fmt_note.pack(anchor="w", padx=10, pady=(0, 2))
+        hair()
+        r = row("キーの高さ")
+        self.key_buttons = chips(
+            r, tuple((kv, "±0" if kv == 0 else f"{kv:+d}")
+                     for kv in (-2, -1, 0, 1, 2)),
+            self._set_key, w=42)
+        hair()
+        r = row("分離の精度")
+        self.sep_buttons = chips(r, tuple(SEP_QUALITIES),
+                                 self._set_sep_quality, w=76)
+        self._label(P, "高精度は時間がかかります", 10, "normal",
+                    SUB).pack(anchor="w", padx=10, pady=(0, 4))
+        # 変換元の選択 (現行コードでは常に非表示だが、参照に備えて
+        # 属性だけは通常版と同じに作っておく)
+        self.vc_row = ctk.CTkFrame(P, fg_color=PANEL)
+        vr = ctk.CTkFrame(self.vc_row, fg_color=PANEL)
+        vr.pack(fill="x", padx=10, pady=2)
+        self._label(vr, "どっちを変換する？", 12, "bold").pack(
+            side="left")
+        vrr = ctk.CTkFrame(vr, fg_color=PANEL)
+        vrr.pack(side="right")
+        self.vc_buttons = chips(
+            vrr, (("song", "元の曲"), ("own", "自分の歌声")),
+            self._set_vc_source, w=84)
+        self.vc_source_note = self._label(
+            self.vc_row, "曲の中の歌声だけ、選んだ声に変えます",
+            10, "normal", SUB)
+        self.vc_source_note.pack(anchor="w", padx=10, pady=(0, 2))
+
+    def _build_train_mod(self, col_c):
+        """MOD用学習パネル: RTと同じリスト行形式。"""
+        P = ctk.CTkFrame(col_c, fg_color=PANEL, corner_radius=0,
+                         border_color=BORDER, border_width=1)
+        self.train_panel = P
+        hair, row, chips = self._mod_list_helpers(P)
+        self._label(P, "声のモデルを学習する", 13, "bold").pack(
+            anchor="w", padx=10, pady=(6, 2))
         self._label(
-            self.rt_panel,
-            "マイクの声を、選んだモデルにその場で変換して出力デバイスへ流します。Discordで使うときは、出力に「CABLE Input」を選んで、Discord側のマイクを「CABLE Output」にしてね。",
-            12, "normal", SUB, wraplength=880).pack(
-            anchor="w", padx=14, pady=(0, 6))
+            P,
+            "上で選んだファイル（歌声でも会話でもOK）を素材に"
+            "して、その声の学習モデルを作ります。学習には時間が"
+            "かかります（10分の素材で30分くらい）。できたモデル"
+            "は「歌わせる」で選べるようになります。",
+            11, "normal", SUB, wraplength=420).pack(
+            anchor="w", padx=10, pady=(0, 4))
+        hair()
+        r = row("モデルの名前（英数字）")
+        self.train_name_entry = ctk.CTkEntry(
+            r, height=24, width=180, corner_radius=0,
+            fg_color=ENTRY_BG, border_color=BTN_BORDER,
+            border_width=1, placeholder_text="例: myvoice1")
+        self.train_name_entry.pack(side="right")
+        self.fonts.append((self.train_name_entry, 12, "normal"))
+        hair()
+        r = row("素材の声はどっち？")
+        self.train_gender_buttons = chips(
+            r, (("female", "女性"), ("male", "男性")),
+            self._set_train_gender, w=64)
+        hair()
+        r = row("学習の長さ")
+        self.train_epochs_buttons = chips(
+            r, ((100, "速い"), (150, "標準")),
+            self._set_train_epochs, w=64)
+        hair()
+        self.train_note = self._label(P, "", 11, "normal", SUB,
+                                      wraplength=420)
+        self.train_note.pack(anchor="w", padx=10, pady=(2, 0))
+        self.train_check_label = self._label(
+            P, "", 11, "normal", SUB, wraplength=420)
+        self.train_check_label.pack(anchor="w", padx=10,
+                                    pady=(2, 6))
 
-        # v1.6.5 UI見直し: パネル内を2列にして縦の長さを半分にする
-        # (左=デバイス系、右=スライダー系、下段=状態と開始ボタン)
-        rt_cols = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
-        # padx を空けないと内側の列が外枠のボーダー (縦ライン) に
-        # かぶって消してしまう (2026-11-30 Suzu 指摘)
-        rt_cols.pack(fill="x", padx=6)
-        rt_left = ctk.CTkFrame(rt_cols, fg_color=PANEL2, width=480)
-        rt_left.pack(side="left", fill="y")
-        rt_left.pack_propagate(False)
-        rt_right = ctk.CTkFrame(rt_cols, fg_color=PANEL2)
-        rt_right.pack(side="left", fill="both", expand=True)
+    def _set_topmost(self, on):
+        """最前面表示の切替 (設定ビュー)。"""
+        self.always_on_top = bool(on)
+        self.settings["always_on_top"] = self.always_on_top
+        try:
+            self.attributes("-topmost", self.always_on_top)
+        except Exception:
+            pass
+        self._paint_topmost_chips()
+        try:
+            save_settings(self.settings)
+        except Exception:
+            pass
 
-        def _rt_row(title, parent=None):
-            f = ctk.CTkFrame(parent or self.rt_panel, fg_color=PANEL2)
-            f.pack(fill="x", padx=14, pady=2)
-            self._label(f, title, 13, "bold").pack(anchor="w",
-                                                   pady=(0, 3))
+    def _paint_topmost_chips(self):
+        for v, b in getattr(self, "topmost_buttons", {}).items():
+            on = (v == getattr(self, "always_on_top", False))
+            try:
+                b.configure(
+                    fg_color=(ACCENT if on else BTN_BG),
+                    text_color=("#04222B" if on else TEXT))
+            except Exception:
+                pass
+
+    def _build_settings_panel(self, parent):
+        """MOD: 設定ビュー (別ウィンドウではなくメニュー内に出す)。"""
+        P = ctk.CTkFrame(parent, fg_color=PANEL2,
+                         border_color=BORDER, border_width=1,
+                         corner_radius=0)
+        self.settings_panel = P
+
+        def hair():
+            ctk.CTkFrame(P, fg_color=BORDER, height=1).pack(
+                fill="x", padx=10, pady=(5, 5))
+
+        def head(text):
+            self._label(P, text, 12, "bold", ACCENT).pack(
+                anchor="w", padx=10, pady=(7, 3))
+
+        self._label(P, "設定", 13, "bold").pack(
+            anchor="w", padx=10, pady=(8, 2))
+        hair()
+        head("通知")
+        self._label(P, "終わったら音で知らせる", 11, "normal",
+                    SUB).pack(anchor="w", padx=10, pady=(0, 3))
+        crow = ctk.CTkFrame(P, fg_color=PANEL2)
+        crow.pack(anchor="w", padx=10, pady=(0, 2))
+        self.chime_buttons = {}
+        for cv, cl in ((True, "鳴らす"), (False, "鳴らさない")):
+            b = ctk.CTkButton(crow, text=cl, width=96, height=26,
+                              corner_radius=0, fg_color=BTN_BG,
+                              border_color=BTN_BORDER, border_width=1,
+                              command=lambda v=cv: self._set_chime(v))
+            b.pack(side="left", padx=(0, 4))
+            self.chime_buttons[cv] = b
+            self.fonts.append((b, 11, "bold"))
+        hair()
+        head("処理デバイス")
+        self._label(
+            P, "学習・変換・分離・リアルタイム変換の処理先。"
+               "GPUが速いです。次に始める処理から適用されます。",
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(0, 3))
+        drow = ctk.CTkFrame(P, fg_color=PANEL2)
+        drow.pack(anchor="w", padx=10, pady=(0, 2))
+        self.device_buttons = {}
+        for dv, dl in (("cuda", "GPU（速い）"), ("cpu", "CPU")):
+            b = ctk.CTkButton(drow, text=dl, width=96, height=26,
+                              corner_radius=0, fg_color=BTN_BG,
+                              border_color=BTN_BORDER, border_width=1,
+                              command=lambda v=dv: self._rt_set_device(v))
+            b.pack(side="left", padx=(0, 4))
+            self.device_buttons[dv] = b
+            self.fonts.append((b, 11, "bold"))
+        hair()
+        head("最前面に表示")
+        self._label(
+            P, "他のウィンドウより手前に表示し続けます。",
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(0, 3))
+        trow = ctk.CTkFrame(P, fg_color=PANEL2)
+        trow.pack(anchor="w", padx=10, pady=(0, 2))
+        self.topmost_buttons = {}
+        for tv, tl in ((True, "する"), (False, "しない")):
+            b = ctk.CTkButton(
+                trow, text=tl, width=96, height=26,
+                corner_radius=0, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=1,
+                command=lambda v=tv: self._set_topmost(v))
+            b.pack(side="left", padx=(0, 4))
+            self.topmost_buttons[tv] = b
+            self.fonts.append((b, 11, "bold"))
+        self._paint_topmost_chips()
+        try:
+            self.attributes("-topmost", self.always_on_top)
+        except Exception:
+            pass
+        hair()
+        head("ホットキー")
+        self._label(
+            P, "他のアプリの画面のままでも効くキーです。「変更」を"
+               "押して使いたいキーを押してください。ボイスプリ"
+               "セットのキーはリアルタイム変換の"
+               "「ショートカット設定」から設定できます。",
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(0, 3))
+        self._hk_labels = {}
+        for hk_key, hk_title in (
+                ("menu", "メニューの表示 / 非表示"),
+                ("bypass", "素の声（変換しない）に切替"),
+                ("rt", "リアルタイム変換の開始 / 停止")):
+            hrow = ctk.CTkFrame(P, fg_color=PANEL2)
+            hrow.pack(fill="x", padx=10, pady=(0, 4))
+            self._label(hrow, hk_title, 11, "normal").pack(
+                side="left")
+            hlab = self._label(hrow, "", 11, "bold", ACCENT)
+            hlab.pack(side="left", padx=(8, 0))
+            self._hk_labels[hk_key] = hlab
+            hcb = ctk.CTkButton(
+                hrow, text="変更", width=62, height=24,
+                corner_radius=0, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=1,
+                command=lambda k=hk_key: self._hotkey_capture_for(k))
+            hcb.pack(side="right")
+            self.fonts.append((hcb, 11, "bold"))
+            hxb = ctk.CTkButton(
+                hrow, text="なし", width=62, height=24,
+                corner_radius=0, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=1,
+                command=lambda k=hk_key: self._set_hotkey(k, ""))
+            hxb.pack(side="right", padx=(0, 4))
+            self.fonts.append((hxb, 11, "bold"))
+        hair()
+        head("追加セットアップ")
+        self._label(
+            P, "あとから機能を追加したり、壊れた部品を直したり"
+               "できます。",
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(0, 3))
+        sbtn = ctk.CTkButton(
+            P, text="追加セットアップを開く", width=200, height=28,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._open_setup)
+        sbtn.pack(anchor="w", padx=10, pady=(0, 10))
+        self.fonts.append((sbtn, 11, "bold"))
+        self._set_chime(self.chime)
+        self._paint_device_chips()
+        self._refresh_hotkey_labels()
+
+    def _build_rt_mod(self, parent):
+        """MODテーマ専用のリアルタイム変換パネル。
+        モックアップv2準拠: 角なし・罫線区切り・値は右端。
+        通常パネルと同じ属性名・同じコントローラを使う。"""
+        P = self.rt_panel = ctk.CTkFrame(
+            parent, fg_color=PANEL2, border_color=BORDER,
+            border_width=1, corner_radius=0)
+        hdr = ctk.CTkFrame(P, fg_color=PANEL2)
+        hdr.pack(fill="x", padx=10, pady=(6, 2))
+        self._label(hdr, "リアルタイム変換", 13, "bold").pack(
+            side="left")
+        self.rt_status_label = self._label(hdr, "待機中", 11, "bold",
+                                           ACCENT)
+        self.rt_status_label.pack(side="right")
+
+        def hair():
+            ctk.CTkFrame(P, fg_color=BORDER, height=1).pack(
+                fill="x", padx=6)
+
+        def row(title):
+            f = ctk.CTkFrame(P, fg_color=PANEL2)
+            f.pack(fill="x", padx=10, pady=2)
+            self._label(f, title, 11, "normal", TEXT, width=118,
+                        anchor="w").pack(side="left")
             return f
 
-        mrow = _rt_row("声のモデル", rt_left)
-        mline = ctk.CTkFrame(mrow, fg_color=PANEL2)
-        mline.pack(fill="x")
-        _rt_displays = [m["display"] for m in self.rvc_models]
+        hair()
+        f = row("モデル選択")
+        _displays = [m["display"] for m in self.rvc_models]
         self.rt_model_menu = ctk.CTkOptionMenu(
-            mline, values=_rt_displays or ["（モデルがありません）"],
-            width=300, height=36,
-            corner_radius=16, fg_color="#242424", button_color="#454545",
-            command=self._rt_set_model)
-        self.rt_model_menu.pack(side="left")
+            f, values=_displays or ["（モデルがありません）"],
+            height=24, corner_radius=0, fg_color=ENTRY_BG,
+            button_color=BTN_BG, command=self._rt_set_model)
+        self.rt_model_menu.pack(side="left", fill="x", expand=True)
         _cur = next((m["display"] for m in self.rvc_models
                      if m["name"] == self.rt_model), None)
         if _cur:
             self.rt_model_menu.set(_cur)
-        self.fonts.append((self.rt_model_menu, 13, "normal"))
+        self.fonts.append((self.rt_model_menu, 12, "normal"))
         self.rt_folder_btn = ctk.CTkButton(
-            mline, text="フォルダを開く", width=110, height=36,
-            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._rt_open_model_folder)
-        self.rt_folder_btn.pack(side="left", padx=(8, 0))
-        self.fonts.append((self.rt_folder_btn, 12, "bold"))
+            f, text="フォルダを開く", width=96, height=24,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._rt_open_model_folder)
+        self.rt_folder_btn.pack(side="left", padx=(6, 0))
+        self.fonts.append((self.rt_folder_btn, 11, "bold"))
 
-        drow = _rt_row("マイク（入力デバイス）", rt_left)
+        hair()
+        f = row("入力元")
+        self.rt_src_buttons = {}
+        for _v, _t in (("mic", "マイク"), ("app", "アプリ")):
+            _b = ctk.CTkButton(
+                f, text=_t, width=76, height=22, corner_radius=0,
+                fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=1,
+                command=lambda vv=_v: self._rt_set_source(vv))
+            _b.pack(side="left", padx=2)
+            self.rt_src_buttons[_v] = _b
+            self.fonts.append((_b, 12, "bold"))
+        hair()
+        f = row("マイク（入力）")
+        self.rt_mic_row = f
         self.rt_in_menu = ctk.CTkOptionMenu(
-            drow, values=["（読み込み中…）"], width=380, height=36,
-            corner_radius=16, fg_color="#242424", button_color="#454545",
+            f, values=["（読み込み中…）"], height=24, corner_radius=0,
+            fg_color=ENTRY_BG, button_color=BTN_BG,
             command=lambda v: self._rt_set_dev("in", v))
-        self.rt_in_menu.pack(fill="x")
-        self.fonts.append((self.rt_in_menu, 12, "normal"))
-        orow = _rt_row("出力デバイス", rt_left)
+        self.rt_in_menu.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.rt_in_menu, 11, "normal"))
+        f = row("アプリ（音声）")
+        self.rt_app_row = f
+        self.rt_app_menu = ctk.CTkOptionMenu(
+            f, values=["（アプリがありません）"], height=24,
+            corner_radius=0, fg_color=ENTRY_BG, button_color=BTN_BG,
+            command=self._rt_set_app)
+        self.rt_app_menu.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.rt_app_menu, 11, "normal"))
+        self.rt_app_btn = ctk.CTkButton(
+            f, text="更新", width=52, height=24, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._rt_refresh_apps)
+        self.rt_app_btn.pack(side="left", padx=(6, 0))
+        self.fonts.append((self.rt_app_btn, 11, "bold"))
+        self._rt_set_source(self.rt_source)
+        hair()
+        f = row("出力デバイス")
+        self.rt_out_row = f
         self.rt_out_menu = ctk.CTkOptionMenu(
-            orow, values=["（読み込み中…）"], width=380, height=36,
-            corner_radius=16, fg_color="#242424", button_color="#454545",
+            f, values=["（読み込み中…）"], height=24, corner_radius=0,
+            fg_color=ENTRY_BG, button_color=BTN_BG,
             command=lambda v: self._rt_set_dev("out", v))
-        self.rt_out_menu.pack(fill="x")
-        self.fonts.append((self.rt_out_menu, 12, "normal"))
-        monrow = _rt_row("モニター（自分の耳で聞く出力・任意）", rt_left)
-        mrow2 = ctk.CTkFrame(monrow, fg_color=PANEL2)
-        mrow2.pack(fill="x")
+        self.rt_out_menu.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.rt_out_menu, 11, "normal"))
+        hair()
+        f = row("モニター出力")
         self.rt_mon_menu = ctk.CTkOptionMenu(
-            mrow2, values=["なし"], width=270, height=36,
-            corner_radius=16, fg_color="#242424", button_color="#454545",
+            f, values=["なし"], height=24, corner_radius=0,
+            fg_color=ENTRY_BG, button_color=BTN_BG,
             command=lambda v: self._rt_set_dev("mon", v))
-        self.rt_mon_menu.pack(side="left")
-        self.fonts.append((self.rt_mon_menu, 12, "normal"))
+        self.rt_mon_menu.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.rt_mon_menu, 11, "normal"))
         self.rt_dev_btn = ctk.CTkButton(
-            mrow2, text="デバイス更新", width=110, height=36,
-            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._rt_refresh_devices)
-        self.rt_dev_btn.pack(side="left", padx=(8, 0))
-        self.fonts.append((self.rt_dev_btn, 12, "bold"))
+            f, text="デバイス更新", width=96, height=24,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._rt_refresh_devices)
+        self.rt_dev_btn.pack(side="left", padx=(6, 0))
+        self.fonts.append((self.rt_dev_btn, 11, "bold"))
 
-        lrow = _rt_row("入力レベル", rt_left)
-        lline = ctk.CTkFrame(lrow, fg_color=PANEL2)
-        lline.pack(fill="x")
+        hair()
+        f = row("入力レベル")
         self.rt_level_bar = ctk.CTkProgressBar(
-            lline, width=280, height=10, corner_radius=5,
-            progress_color=ACCENT, fg_color="#242424")
+            f, height=6, corner_radius=0, progress_color=ACCENT,
+            fg_color=ENTRY_BG)
         self.rt_level_bar.set(0)
-        self.rt_level_bar.pack(side="left")
-        self.rt_level_label = self._label(lline, "--- dB", 12, "bold")
-        self.rt_level_label.pack(side="left", padx=(10, 0))
+        self.rt_level_bar.pack(side="left", fill="x", expand=True)
+        self.rt_level_label = self._label(f, "--- dB", 12, "bold",
+                                          ACCENT, width=56, anchor="e")
+        self.rt_level_label.pack(side="left", padx=(8, 0))
 
-        def _rt_slider(title, from_, to, steps, val, cmd, fmt):
-            f = _rt_row(title, rt_right)
-            line = ctk.CTkFrame(f, fg_color=PANEL2)
-            line.pack(fill="x")
-            s = ctk.CTkSlider(line, from_=from_, to=to,
-                              number_of_steps=steps, width=280,
-                              progress_color=ACCENT, button_color=ACCENT,
+        def slider_row(title, from_, to, steps, val, cmd, fmt):
+            hair()
+            f = row(title)
+            s = ctk.CTkSlider(f, from_=from_, to=to,
+                              number_of_steps=steps,
+                              progress_color=ACCENT,
+                              button_color=ACCENT, height=10,
                               command=cmd)
             s.set(val)
-            s.pack(side="left")
-            lab = self._label(line, fmt(val), 13, "bold")
-            lab.pack(side="left", padx=(10, 0))
+            s.pack(side="left", fill="x", expand=True)
+            lab = self._label(f, fmt(val), 12, "bold", ACCENT,
+                              width=64, anchor="e")
+            lab.pack(side="left", padx=(8, 0))
             return s, lab
 
-        self.rt_pitch_slider, self.rt_pitch_label = _rt_slider(
-            "ピッチ（声の高さ）", -12, 12, 24, self.rt_pitch,
-            self._rt_set_pitch, lambda v: f"{int(round(v)):+d}")
-        self.rt_index_slider, self.rt_index_label = _rt_slider(
-            "Index率（モデルの声の濃さ）", 0, 1, 20, self.rt_index_rate,
+        self.rt_pitch_slider, self.rt_pitch_label = slider_row(
+            "ピッチ", -12, 12, 24, self.rt_pitch, self._rt_set_pitch,
+            lambda v: f"{int(round(v)):+d}")
+        self.rt_index_slider, self.rt_index_label = slider_row(
+            "Index率", 0, 1, 20, self.rt_index_rate,
             self._rt_set_index_rate, lambda v: f"{float(v):.2f}")
-        self.rt_protect_slider, self.rt_protect_label = _rt_slider(
-            "Protect（子音の保護・小さいほど変換が強い）", 0, 0.5, 50,
-            self.rt_protect, self._rt_set_protect,
-            lambda v: f"{float(v):.2f}")
-        self.rt_gate_slider, self.rt_gate_label = _rt_slider(
-            "ノイズゲート（小さい音を変換しない）", -60, -20, 40,
-            self.rt_gate, self._rt_set_gate,
-            lambda v: f"{int(round(v))} dB")
+        self.rt_protect_slider, self.rt_protect_label = slider_row(
+            "Protect", 0, 0.5, 50, self.rt_protect,
+            self._rt_set_protect, lambda v: f"{float(v):.2f}")
+        self.rt_gate_slider, self.rt_gate_label = slider_row(
+            "ノイズゲート", -60, -20, 40, self.rt_gate,
+            self._rt_set_gate, lambda v: f"{int(round(v))} dB")
+        self.rt_gain_slider, self.rt_gain_label = slider_row(
+            "入力音量", -20, 20, 40, self.rt_gain_db,
+            self._rt_set_gain_db,
+            lambda v: f"{int(round(v)):+d} dB")
 
-        brow = _rt_row("ブロック長（小さいほど遅延が小さい）", rt_right)
-        bbtns = ctk.CTkFrame(brow, fg_color=PANEL2)
-        bbtns.pack(fill="x")
-        self.rt_block_buttons = {}
-        for bv, bl in ((0.15, "速い"), (0.25, "標準"), (0.4, "安定")):
-            b = ctk.CTkButton(bbtns, text=bl, width=110, height=36,
-                              corner_radius=18, fg_color="#454545",
-                              border_color="#5F5F5F", border_width=2,
-                              command=lambda v=bv: self._rt_set_block(v))
-            b.pack(side="left", padx=3)
-            self.rt_block_buttons[bv] = b
-            self.fonts.append((b, 14, "bold"))
+        def chip_row(title, items, setter):
+            hair()
+            f = row(title)
+            btns = {}
+            for v, t in items:
+                b = ctk.CTkButton(
+                    f, text=t, width=76, height=22, corner_radius=0,
+                    fg_color=BTN_BG, border_color=BTN_BORDER,
+                    border_width=1, command=lambda vv=v: setter(vv))
+                b.pack(side="left", padx=2)
+                btns[v] = b
+                self.fonts.append((b, 12, "bold"))
+            return btns
+
+        self.rt_block_buttons = chip_row(
+            "ブロック長",
+            ((0.15, "速い"), (0.25, "標準"), (0.4, "安定")),
+            self._rt_set_block)
         self._rt_set_block(self.rt_block)
-
-        drow2 = _rt_row("処理デバイス（変更は次回の変換開始から）", rt_right)
-        dbtns = ctk.CTkFrame(drow2, fg_color=PANEL2)
-        dbtns.pack(fill="x")
-        self.rt_device_buttons = {}
-        for dv, dl in (("cuda", "GPU（速い）"), ("cpu", "CPU")):
-            b = ctk.CTkButton(dbtns, text=dl, width=110, height=36,
-                              corner_radius=18, fg_color="#454545",
-                              border_color="#5F5F5F", border_width=2,
-                              command=lambda v=dv: self._rt_set_device(v))
-            b.pack(side="left", padx=3)
-            self.rt_device_buttons[dv] = b
-            self.fonts.append((b, 14, "bold"))
+        self.rt_device_buttons = chip_row(
+            "処理デバイス", (("cuda", "GPU（速い）"), ("cpu", "CPU")),
+            self._rt_set_device)
         self._rt_set_device(self.process_device)
         self._rt_apply_profile()
 
-        byrow = _rt_row("声の出し方（変換中でも切替できます）", rt_right)
+        hair()
+        f = row("素の声（変換しない）")
         self.rt_bypass_btn = ctk.CTkButton(
-            byrow, text="素の声に切替（変換しない）", width=300,
-            height=36, corner_radius=16, fg_color=BTN_BG,
-            border_color=BTN_BORDER, border_width=2,
+            f, text="● OFF", width=132, height=22, corner_radius=0,
+            fg_color=PANEL2, text_color=STATUS_RED,
             command=self._rt_toggle_bypass, state="disabled")
-        self.rt_bypass_btn.pack(anchor="w")
+        self.rt_bypass_btn.pack(side="right")
         self.fonts.append((self.rt_bypass_btn, 12, "bold"))
 
-        prow = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
-        prow.pack(fill="x", padx=14, pady=(6, 0))
-        self._label(prow, "ボイスプリセット", 13, "bold").pack(
-            side="left")
-        self.rt_preset_btns = ctk.CTkFrame(prow, fg_color=PANEL2)
-        self.rt_preset_btns.pack(side="left", padx=(10, 0))
+        hair()
+        f = row("入力を録音")
+        self.rt_rec_btn = ctk.CTkButton(
+            f, text="● OFF", width=132, height=22, corner_radius=0,
+            fg_color=PANEL2, text_color=STATUS_RED,
+            command=self._rt_toggle_rec)
+        self.rt_rec_btn.pack(side="right")
+        self.fonts.append((self.rt_rec_btn, 12, "bold"))
+
+        hair()
+        f = row("ボイスプリセット")
+        self.rt_preset_btns = ctk.CTkFrame(f, fg_color=PANEL2)
+        self.rt_preset_btns.pack(side="left", fill="x", expand=True)
+        f2 = row("")
+        self.rt_preset_add_btn = ctk.CTkButton(
+            f2, text="追加", width=52, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._rt_preset_save)
+        self.rt_preset_add_btn.pack(side="left")
+        self.fonts.append((self.rt_preset_add_btn, 11, "bold"))
         self.rt_preset_save_btn = ctk.CTkButton(
-            prow, text="＋ 今の設定を保存", width=150, height=32,
-            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._rt_preset_save)
-        self.rt_preset_save_btn.pack(side="right")
-        self.fonts.append((self.rt_preset_save_btn, 12, "bold"))
-        self.rt_preset_manage_btn = ctk.CTkButton(
-            prow, text="管理", width=70, height=32,
-            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
-            border_width=2, command=self._rt_presets_manage)
-        self.rt_preset_manage_btn.pack(side="right", padx=(0, 8))
-        self.fonts.append((self.rt_preset_manage_btn, 12, "bold"))
+            f2, text="保存", width=52, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._rt_preset_save_btn)
+        self.rt_preset_save_btn.pack(side="left", padx=(6, 0))
+        self.fonts.append((self.rt_preset_save_btn, 11, "bold"))
+        self.rt_preset_del_btn = ctk.CTkButton(
+            f2, text="削除", width=52, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._rt_preset_delete_btn)
+        self.rt_preset_del_btn.pack(side="left", padx=(6, 0))
+        self.fonts.append((self.rt_preset_del_btn, 11, "bold"))
+        self.rt_preset_key_btn = ctk.CTkButton(
+            f2, text="ショートカット設定", width=118, height=22,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._rt_preset_hotkey_btn)
+        self.rt_preset_key_btn.pack(side="left", padx=(6, 0))
+        self.fonts.append((self.rt_preset_key_btn, 11, "bold"))
         self._rt_preset_refresh_btns()
 
-        self.rt_status_label = self._label(
-            self.rt_panel, "待機中", 13, "bold", SUB, wraplength=880)
-        self.rt_status_label.pack(anchor="w", padx=14, pady=(8, 2))
-        self.rt_note = self._label(
-            self.rt_panel, "", 11, "normal", SUB, wraplength=880)
-        self.rt_note.pack(anchor="w", padx=14, pady=(0, 12))
+        hair()
+        self.rt_note = self._label(P, "", 11, "normal", SUB,
+                                   wraplength=420)
+        self.rt_note.pack(anchor="w", padx=10, pady=(4, 8))
+
 
     # ---------- リアルタイム変換 (v1.6.4) ----------
     def _sub_env(self):
@@ -1895,12 +2810,27 @@ class App(_Base):
         setattr(self, key, val)
         self.settings[key] = val
         save_settings(self.settings)
-        # モニターは変換中でも切り替えられる (マイク/出力は開始時のみ)
+        # モニター/入力/出力は変換中でも切り替えられる
         if kind == "mon" and self.rt_proc:
             idx = self.rt_dev_map.get(val) if val else None
             self.rt_pending_mon = val
             self._rt_send(f"monitor={idx if idx is not None else -1}")
             self.rt_status_label.configure(text="モニターを切り替え中…")
+        elif kind == "out" and self.rt_proc:
+            idx = self.rt_dev_map.get(val) if val else None
+            if idx is not None:
+                self.rt_pending_out = val
+                self._rt_send(f"output={idx}")
+                self.rt_status_label.configure(
+                    text="出力を切り替え中…")
+        elif kind == "in" and self.rt_proc \
+                and self.rt_active_source == "mic":
+            idx = self.rt_dev_map.get(val) if val else None
+            if idx is not None:
+                self.rt_pending_in = val
+                self._rt_send(f"input={idx}")
+                self.rt_status_label.configure(
+                    text="入力を切り替え中…")
 
     def _rt_revert_mon_menu(self):
         """モニター切り替え失敗時に表示を現在の出力先へ戻す。"""
@@ -1911,6 +2841,25 @@ class App(_Base):
             self.rt_mon_menu.set(self.rt_active_mon or "なし")
         except Exception:
             pass
+
+    def _rt_revert_dev_menu(self, kind):
+        """入力/出力の切替失敗時に表示を現在のデバイスへ戻す。"""
+        if kind == "in":
+            self.rt_in_dev = self.rt_active_in
+            self.settings["rt_in_dev"] = self.rt_in_dev
+            save_settings(self.settings)
+            try:
+                self.rt_in_menu.set(self.rt_active_in)
+            except Exception:
+                pass
+        elif kind == "out":
+            self.rt_out_dev = self.rt_active_out
+            self.settings["rt_out_dev"] = self.rt_out_dev
+            save_settings(self.settings)
+            try:
+                self.rt_out_menu.set(self.rt_active_out)
+            except Exception:
+                pass
 
     def _rt_open_model_folder(self):
         target = os.path.join(RVC_MODELS_DIR, self.rt_model) \
@@ -2008,6 +2957,17 @@ class App(_Base):
         save_settings(self.settings)
         self._rt_send(f"gate={self.rt_gate}")
 
+    def _rt_set_gain_db(self, v):
+        self.rt_gain_db = float(int(round(float(v))))
+        try:
+            self.rt_gain_label.configure(
+                text=f"{int(self.rt_gain_db):+d} dB")
+        except Exception:
+            pass
+        self.settings["rt_gain_db"] = self.rt_gain_db
+        save_settings(self.settings)
+        self._rt_send(f"gain_db={self.rt_gain_db}")
+
     def _rt_set_block(self, v):
         self.rt_block = float(v)
         self.settings["rt_block"] = self.rt_block
@@ -2045,6 +3005,18 @@ class App(_Base):
 
     def _rt_paint_bypass_btn(self):
         try:
+            if THEME == "mod":
+                _hk = (f"（{self.hotkey_bypass}）"
+                       if self.hotkey_bypass else "")
+                if self.rt_bypass:
+                    self.rt_bypass_btn.configure(
+                        text="● ON" + _hk, text_color=GREEN,
+                        fg_color=PANEL2)
+                else:
+                    self.rt_bypass_btn.configure(
+                        text="● OFF" + _hk, text_color=STATUS_RED,
+                        fg_color=PANEL2)
+                return
             if self.rt_bypass:
                 self.rt_bypass_btn.configure(
                     text="変換に戻す", fg_color=ACCENT)
@@ -2065,6 +3037,35 @@ class App(_Base):
             return
         for w in frame.winfo_children():
             w.destroy()
+        if THEME == "mod":
+            names = [p["name"] for p in self.rt_presets]
+            if getattr(self, "rt_preset_sel", "") not in names:
+                self.rt_preset_sel = names[0] if names else ""
+            menu = ctk.CTkOptionMenu(
+                frame,
+                values=names if names else ["（プリセットなし）"],
+                width=150, height=22, corner_radius=0,
+                fg_color=BTN_BG, button_color=BORDER,
+                button_hover_color=BTN_BORDER, text_color=TEXT,
+                dropdown_fg_color=BTN_BG, dropdown_text_color=TEXT,
+                dropdown_hover_color=BORDER,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                dropdown_font=ctk.CTkFont(size=11),
+                command=self._rt_on_preset_menu)
+            menu.pack(side="left")
+            if self.rt_preset_sel:
+                menu.set(self.rt_preset_sel)
+            self.rt_preset_menu = menu
+            sel = next((p for p in self.rt_presets
+                        if p["name"] == self.rt_preset_sel), None)
+            hint = self._label(
+                frame,
+                f"キー: {sel['hotkey']}" if (
+                    sel is not None and sel.get("hotkey")) else "",
+                10, "bold", GREEN)
+            hint.pack(side="left", padx=(6, 0))
+            self.rt_preset_key_hint = hint
+            return
         if not self.rt_presets:
             self._label(
                 frame, "（まだありません。「＋ 今の設定を保存」から作れます）",
@@ -2081,11 +3082,76 @@ class App(_Base):
             b.pack(side="left", padx=3)
             self.fonts.append((b, 12, "bold"))
 
+    def _mod_input_dialog(self, text, title, initial=""):
+        """MOD風の入力ダイアログ (最前面ONでも裏に隠れない)。"""
+        result = {"value": None}
+        dlg = ctk.CTkToplevel(self)
+        dlg.title(title)
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        if THEME == "mod":
+            dlg.overrideredirect(True)
+            strip = ctk.CTkFrame(dlg, fg_color=PANEL,
+                                 corner_radius=0, height=30)
+            strip.pack(fill="x")
+            strip.pack_propagate(False)
+            self._label(strip, title, 12, "bold").pack(
+                side="left", padx=(10, 0), pady=4)
+        if getattr(self, "always_on_top", False):
+            try:
+                dlg.attributes("-topmost", True)
+            except Exception:
+                pass
+        self._label(dlg, text, 12, "normal", SUB).pack(
+            anchor="w", padx=14, pady=(12, 4))
+        entry = ctk.CTkEntry(
+            dlg, height=30, corner_radius=0, fg_color=ENTRY_BG,
+            border_color=BTN_BORDER, border_width=1)
+        entry.pack(fill="x", padx=14, pady=(0, 8))
+        if initial:
+            entry.insert(0, initial)
+
+        def ok():
+            result["value"] = entry.get()
+            dlg.destroy()
+
+        def cancel():
+            dlg.destroy()
+
+        brow = ctk.CTkFrame(dlg, fg_color=BG)
+        brow.pack(fill="x", padx=14, pady=(0, 12))
+        okb = ctk.CTkButton(
+            brow, text="OK", width=90, height=28, corner_radius=0,
+            fg_color=ACCENT, text_color="#04222B", command=ok)
+        okb.pack(side="right")
+        self.fonts.append((okb, 12, "bold"))
+        cnb = ctk.CTkButton(
+            brow, text="キャンセル", width=90, height=28,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=cancel)
+        cnb.pack(side="right", padx=(0, 6))
+        self.fonts.append((cnb, 12, "bold"))
+        entry.bind("<Return>", lambda e: ok())
+        entry.bind("<Escape>", lambda e: cancel())
+        try:
+            x = self.winfo_rootx() + (self.winfo_width() - 340) // 2
+            y = self.winfo_rooty() + 120
+            dlg.geometry(f"340x172+{x}+{y}")
+        except Exception:
+            pass
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        entry.focus_force()
+        self.wait_window(dlg)
+        return result["value"]
+
     def _rt_preset_save(self):
-        dlg = ctk.CTkInputDialog(
-            text="プリセットの名前（例: ゲーム用、歌用）",
-            title="ボイスプリセットを保存")
-        name = (dlg.get_input() or "").strip()
+        name = (self._mod_input_dialog(
+            "プリセットの名前（例: ゲーム用、歌用）",
+            "ボイスプリセットを保存") or "").strip()
         if not name:
             return
         if len(name) > 16:
@@ -2104,12 +3170,75 @@ class App(_Base):
             if len(self.rt_presets) >= 8:
                 messagebox.showinfo(
                     "VOXFORGE", "プリセットは8個までです。"
-                    "「管理」から古いのを消してね")
+                    "「削除」で古いのを消してね")
                 return
             self.rt_presets.append(ent)
+        self.rt_preset_sel = name
         self._rt_presets_save_settings()
         self._rt_preset_refresh_btns()
         self._hotkeys_register()
+
+    def _rt_on_preset_menu(self, name):
+        if any(p["name"] == name for p in self.rt_presets):
+            self.rt_preset_sel = name
+            self._rt_apply_preset(name)
+            self.after(50, self._rt_preset_refresh_btns)
+
+    def _rt_preset_save_btn(self):
+        name = getattr(self, "rt_preset_sel", "")
+        tgt = next((p for p in self.rt_presets
+                    if p["name"] == name), None)
+        if tgt is None:
+            self._rt_preset_save()
+            return
+        tgt["model"] = self.rt_model
+        tgt["pitch"] = self.rt_pitch
+        tgt["index_rate"] = self.rt_index_rate
+        tgt["protect"] = self.rt_protect
+        self._rt_presets_save_settings()
+        self._rt_preset_refresh_btns()
+        try:
+            self.rt_status_label.configure(
+                text=f"プリセット「{name}」を上書き保存しました")
+        except Exception:
+            pass
+
+    def _rt_preset_delete_btn(self):
+        name = getattr(self, "rt_preset_sel", "")
+        if not any(p["name"] == name for p in self.rt_presets):
+            messagebox.showinfo("VOXFORGE",
+                                "先にプリセットを選んでね")
+            return
+        if not messagebox.askyesno(
+                "VOXFORGE",
+                f"プリセット「{name}」を削除しますか？"):
+            return
+        self.rt_presets = [p for p in self.rt_presets
+                           if p["name"] != name]
+        self.rt_preset_sel = ""
+        self._rt_presets_save_settings()
+        self._hotkeys_register()
+        self._rt_preset_refresh_btns()
+
+    def _rt_preset_hotkey_btn(self):
+        name = getattr(self, "rt_preset_sel", "")
+        tgt = next((p for p in self.rt_presets
+                    if p["name"] == name), None)
+        if tgt is None:
+            messagebox.showinfo("VOXFORGE",
+                                "先にプリセットを選んでね")
+            return
+
+        def _done(spec):
+            tgt["hotkey"] = spec
+            self._rt_presets_save_settings()
+            self._hotkeys_register()
+            self._rt_preset_refresh_btns()
+
+        self._hotkey_capture(
+            tgt.get("hotkey", ""), _done,
+            prompt=getattr(self, "rt_preset_key_hint", None),
+            prompt_text="キー: キーを押して下さい")
 
     def _rt_apply_preset(self, name):
         p = next((x for x in self.rt_presets if x["name"] == name), None)
@@ -2257,6 +3386,15 @@ class App(_Base):
                 return mods, 0x70 + n - 1
         if low == "space":
             return mods, 0x20
+        named = {"ins": 0x2D, "insert": 0x2D, "del": 0x2E,
+                 "delete": 0x2E, "home": 0x24, "end": 0x23,
+                 "pgup": 0x21, "pageup": 0x21, "prior": 0x21,
+                 "pgdn": 0x22, "pagedown": 0x22, "next": 0x22,
+                 "up": 0x26, "down": 0x28, "left": 0x25,
+                 "right": 0x27, "enter": 0x0D, "return": 0x0D,
+                 "tab": 0x09, "backspace": 0x08}
+        if low in named:
+            return mods, named[low]
         return None
 
     def _hotkeys_register(self):
@@ -2279,7 +3417,8 @@ class App(_Base):
         actions = {}
         hid = 1
         for which, spec in (("bypass", self.hotkey_bypass),
-                            ("rt", self.hotkey_rt)):
+                            ("rt", self.hotkey_rt),
+                            ("menu", self.hotkey_menu)):
             parsed = self._hotkey_parse(spec)
             if parsed:
                 mapping[hid] = parsed
@@ -2328,6 +3467,8 @@ class App(_Base):
                     self._rt_toggle_bypass()
                 elif which == "rt":
                     self._hotkey_toggle_rt()
+                elif which == "menu":
+                    self._toggle_menu_visible()
                 elif which == "preset":
                     self._rt_apply_preset(name)
         except queue.Empty:
@@ -2349,6 +3490,9 @@ class App(_Base):
         elif which == "rt":
             self.hotkey_rt = spec
             self.settings["hotkey_rt"] = spec
+        elif which == "menu":
+            self.hotkey_menu = spec
+            self.settings["hotkey_menu"] = spec
         save_settings(self.settings)
         self._hotkeys_register()
         self._refresh_hotkey_labels()
@@ -2356,85 +3500,157 @@ class App(_Base):
     def _refresh_hotkey_labels(self):
         labels = getattr(self, "_hk_labels", {})
         for which, spec in (("bypass", self.hotkey_bypass),
-                            ("rt", self.hotkey_rt)):
+                            ("rt", self.hotkey_rt),
+                            ("menu", self.hotkey_menu)):
             lab = labels.get(which)
             if lab is not None:
                 try:
-                    lab.configure(text=spec or "（なし）")
+                    if spec:
+                        lab.configure(text=spec,
+                                      text_color=GREEN)
+                    else:
+                        lab.configure(text="未設定",
+                                      text_color=STATUS_RED)
                 except Exception:
                     pass
+        self._rt_paint_bypass_btn()
 
     def _hotkey_capture_for(self, which):
-        cur = self.hotkey_bypass if which == "bypass" else self.hotkey_rt
+        cur = {"bypass": self.hotkey_bypass,
+               "rt": self.hotkey_rt,
+               "menu": self.hotkey_menu}.get(which, "")
         self._hotkey_capture(
-            cur, lambda spec: self._set_hotkey(which, spec))
+            cur, lambda spec: self._set_hotkey(which, spec),
+            prompt=getattr(self, "_hk_labels", {}).get(which))
 
-    def _hotkey_capture(self, current, on_done):
-        """キーを押してもらって割り当てを決める小さなダイアログ。"""
-        dlg = ctk.CTkToplevel(self)
-        dlg.title("ホットキー設定")
-        dlg.configure(fg_color=BG)
-        dlg.transient(self)
-        self._label(dlg, "使いたいキーを押してください", 15,
-                    "bold").pack(anchor="w", padx=18, pady=(14, 2))
-        self._label(
-            dlg, "Ctrl / Alt / Shift との組み合わせもできます。"
-                 "Esc でやめます。",
-            12, "normal", SUB).pack(anchor="w", padx=18, pady=(0, 6))
-        self._label(dlg, current or "（未設定）", 17, "bold",
-                    ACCENT).pack(anchor="w", padx=18, pady=(0, 12))
-        held = set()
+    def _hk_keysym_name(self, keysym):
+        """Tk の keysym を割り当て文字列のキー名にする。"""
+        low = keysym.lower()
+        if len(keysym) == 1 and keysym.isalnum():
+            return keysym.upper()
+        if low.startswith("f") and low[1:].isdigit() \
+                and 1 <= int(low[1:]) <= 12:
+            return "F" + low[1:]
+        table = {"space": "Space", "insert": "Ins",
+                 "delete": "Del", "home": "Home", "end": "End",
+                 "prior": "PgUp", "next": "PgDn", "up": "Up",
+                 "down": "Down", "left": "Left", "right": "Right",
+                 "return": "Enter", "kp_enter": "Enter",
+                 "tab": "Tab", "backspace": "BackSpace"}
+        return table.get(low)
+
+    def _hk_capture_cancel(self):
+        st = getattr(self, "_hk_capture_state", None)
+        if st is not None:
+            try:
+                st["finish"](None)
+            except Exception:
+                self._hk_capture_state = None
+
+    def _hotkey_capture(self, current, on_done, prompt=None,
+                        prompt_text="キーを押して下さい"):
+        """ポップアップなしのキー取得: 呼び出し側の表示を
+        「キーを押して下さい」に変えて、次のキー入力を
+        割り当てにする。Esc でやめる。"""
+        self._hk_capture_cancel()
+        prev = None
+        if prompt is not None:
+            try:
+                prev = (prompt.cget("text"),
+                        prompt.cget("text_color"))
+                prompt.configure(text=prompt_text,
+                                 text_color=ACCENT)
+            except Exception:
+                prev = None
+        state = {"done": False, "held": set(), "fids": [],
+                 "blink_id": None, "blink_on": True}
+
+        def blink():
+            if state["done"] or prompt is None:
+                return
+            try:
+                state["blink_on"] = not state["blink_on"]
+                prompt.configure(
+                    text_color=(ACCENT if state["blink_on"]
+                                else SUB))
+            except Exception:
+                pass
+            state["blink_id"] = self.after(450, blink)
+
+        def finish(spec):
+            if state["done"]:
+                return
+            state["done"] = True
+            self._hk_capture_state = None
+            if state["blink_id"] is not None:
+                try:
+                    self.after_cancel(state["blink_id"])
+                except Exception:
+                    pass
+                state["blink_id"] = None
+            for seq, fid in state["fids"]:
+                try:
+                    self.unbind_all(seq, fid)
+                except Exception:
+                    pass
+            if spec is None and prompt is not None and prev:
+                try:
+                    prompt.configure(text=prev[0],
+                                     text_color=prev[1])
+                except Exception:
+                    pass
+            if spec is not None:
+                on_done(spec)
 
         def on_press(e):
             low = e.keysym.lower()
             if low in ("control_l", "control_r"):
-                held.add("ctrl")
+                state["held"].add("ctrl")
                 return
             if low in ("alt_l", "alt_r"):
-                held.add("alt")
+                state["held"].add("alt")
                 return
             if low in ("shift_l", "shift_r"):
-                held.add("shift")
+                state["held"].add("shift")
                 return
             if low == "escape":
-                dlg.destroy()
+                finish(None)
                 return
-            key = None
-            if len(e.keysym) == 1 and e.keysym.isalnum():
-                key = e.keysym.upper()
-            elif low.startswith("f") and low[1:].isdigit() \
-                    and 1 <= int(low[1:]) <= 12:
-                key = "F" + low[1:]
-            elif low == "space":
-                key = "Space"
+            key = self._hk_keysym_name(e.keysym)
             if key is None:
                 return
             parts = []
-            if "ctrl" in held:
+            if "ctrl" in state["held"]:
                 parts.append("Ctrl")
-            if "alt" in held:
+            if "alt" in state["held"]:
                 parts.append("Alt")
-            if "shift" in held:
+            if "shift" in state["held"]:
                 parts.append("Shift")
-            on_done("+".join(parts + [key]))
-            dlg.destroy()
+            finish("+".join(parts + [key]))
 
         def on_release(e):
             low = e.keysym.lower()
             if low in ("control_l", "control_r"):
-                held.discard("ctrl")
+                state["held"].discard("ctrl")
             elif low in ("alt_l", "alt_r"):
-                held.discard("alt")
+                state["held"].discard("alt")
             elif low in ("shift_l", "shift_r"):
-                held.discard("shift")
+                state["held"].discard("shift")
 
-        dlg.bind("<KeyPress>", on_press)
-        dlg.bind("<KeyRelease>", on_release)
+        state["fids"] = [
+            ("<KeyPress>", self.bind_all("<KeyPress>", on_press,
+                                         add="+")),
+            ("<KeyRelease>", self.bind_all("<KeyRelease>",
+                                           on_release, add="+")),
+        ]
+        self._hk_capture_state = {"finish": finish}
+        if prompt is not None:
+            state["blink_id"] = self.after(450, blink)
+        self.after(20000, lambda: finish(None))
         try:
-            dlg.grab_set()
+            self.focus_force()
         except Exception:
             pass
-        dlg.focus_force()
 
     # ---------- 学習素材チェック (v1.6.6) ----------
     def _material_check_start(self, path, token):
@@ -2541,6 +3757,202 @@ class App(_Base):
         return (os.path.join(d, pths[0]),
                 os.path.join(d, idxs[0]) if idxs else "")
 
+    # ---------- 入力元 (マイク / アプリ) と録音 ----------
+    def _rt_set_source(self, src):
+        self.rt_source = src
+        self.settings["rt_source"] = src
+        save_settings(self.settings)
+        for v, b in getattr(self, "rt_src_buttons", {}).items():
+            try:
+                b.configure(
+                    fg_color=ACCENT if v == src else BTN_BG,
+                    text_color="#04222B" if v == src else TEXT)
+            except Exception:
+                pass
+        mic_row = getattr(self, "rt_mic_row", None)
+        app_row = getattr(self, "rt_app_row", None)
+        out_row = getattr(self, "rt_out_row", None)
+        kw = {"fill": "x", "padx": 10, "pady": 2}
+        if out_row is not None:
+            kw["before"] = out_row
+        try:
+            if src == "app":
+                if mic_row is not None:
+                    mic_row.pack_forget()
+                if app_row is not None:
+                    app_row.pack(**kw)
+                self._rt_refresh_apps()
+            else:
+                if app_row is not None:
+                    app_row.pack_forget()
+                if mic_row is not None:
+                    mic_row.pack(**kw)
+        except Exception:
+            pass
+        self._rt_source_live_switch(src)
+
+    def _rt_source_live_switch(self, src):
+        # 変換中の入力元切替 (失敗したら表示を元に戻す)
+        if not self.rt_proc or src == self.rt_active_source:
+            return
+        if src == "app":
+            pid = self._rt_resolve_app_pid()
+            if pid is None:
+                self.rt_source = self.rt_active_source
+                self.settings["rt_source"] = self.rt_source
+                save_settings(self.settings)
+                self._rt_set_source(self.rt_active_source)
+                self.rt_status_label.configure(
+                    text="アプリが見つかりません（起動してから"
+                         "切り替えてね）")
+                return
+            self._rt_send(f"app={pid}")
+            self.rt_status_label.configure(
+                text="アプリ音声に切り替え中…")
+        else:
+            idx = self.rt_dev_map.get(self.rt_in_dev)
+            if idx is None:
+                self.rt_source = self.rt_active_source
+                self.settings["rt_source"] = self.rt_source
+                save_settings(self.settings)
+                self._rt_set_source(self.rt_active_source)
+                return
+            self.rt_pending_in = self.rt_in_dev
+            self._rt_send(f"input={idx}")
+            self.rt_status_label.configure(
+                text="マイク入力に切り替え中…")
+
+    def _rt_list_apps(self):
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        found = {}
+        own_pid = os.getpid()
+        own_exe = os.path.basename(sys.executable).lower()
+
+        def cb(hwnd, _lparam):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                n = user32.GetWindowTextLengthW(hwnd)
+                if n == 0:
+                    return True
+                tbuf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, tbuf, n + 1)
+                title = tbuf.value.strip()
+                if not title or title == "Program Manager":
+                    return True
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(
+                    hwnd, ctypes.byref(pid))
+                if pid.value == own_pid or pid.value in found:
+                    return True
+                h = kernel32.OpenProcess(0x1000, False, pid.value)
+                if not h:
+                    return True
+                try:
+                    pbuf = ctypes.create_unicode_buffer(512)
+                    size = wintypes.DWORD(512)
+                    if not kernel32.QueryFullProcessImageNameW(
+                            h, 0, pbuf, ctypes.byref(size)):
+                        return True
+                    exe = pbuf.value.replace("\\", "/") \
+                        .split("/")[-1]
+                finally:
+                    kernel32.CloseHandle(h)
+                if exe.lower() == own_exe:
+                    return True
+                stem = exe[:-4] if exe.lower().endswith(".exe") \
+                    else exe
+                label = f"{stem}｜{title[:22]}"
+                found[pid.value] = {"label": label, "exe": exe,
+                                    "pid": pid.value}
+            except Exception:
+                pass
+            return True
+
+        proc_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows(proc_type(cb), 0)
+        return sorted(found.values(),
+                      key=lambda a: a["exe"].lower())
+
+    def _rt_refresh_apps(self):
+        apps = self._rt_list_apps()
+        self.rt_app_map = {a["label"]: a for a in apps}
+        labels = [a["label"] for a in apps]
+        try:
+            self.rt_app_menu.configure(
+                values=labels or ["（アプリがありません）"])
+            sel = next((a["label"] for a in apps
+                        if a["exe"].lower()
+                        == self.rt_app_exe.lower()), None)
+            if sel:
+                self.rt_app_menu.set(sel)
+            elif labels:
+                self.rt_app_menu.set(labels[0])
+                self.rt_app_exe = apps[0]["exe"]
+        except Exception:
+            pass
+
+    def _rt_set_app(self, label):
+        a = self.rt_app_map.get(label)
+        if a:
+            self.rt_app_exe = a["exe"]
+            self.settings["rt_app_exe"] = a["exe"]
+            save_settings(self.settings)
+            if self.rt_proc and self.rt_active_source == "app":
+                self._rt_send(f"app={a['pid']}")
+                self.rt_status_label.configure(
+                    text="アプリを切り替え中…")
+
+    def _rt_resolve_app_pid(self):
+        if not self.rt_app_exe:
+            return None
+        for a in self._rt_list_apps():
+            if a["exe"].lower() == self.rt_app_exe.lower():
+                return a["pid"]
+        return None
+
+    def _rt_rec_path(self):
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        if self.rt_source == "app" and self.rt_app_exe:
+            stem = self.rt_app_exe[:-4] \
+                if self.rt_app_exe.lower().endswith(".exe") \
+                else self.rt_app_exe
+            name = f"録音_{stem}_{stamp}.wav"
+        else:
+            name = f"録音_マイク_{stamp}.wav"
+        return os.path.join(OUTDIR, name)
+
+    def _rt_paint_rec_btn(self):
+        try:
+            if self.rt_rec_on:
+                self.rt_rec_btn.configure(text="● ON",
+                                          text_color=GREEN)
+            else:
+                self.rt_rec_btn.configure(text="● OFF",
+                                          text_color=STATUS_RED)
+        except Exception:
+            pass
+
+    def _rt_toggle_rec(self):
+        self.rt_rec_on = not self.rt_rec_on
+        self._rt_paint_rec_btn()
+        if self.rt_proc:
+            if self.rt_rec_on:
+                self.rt_rec_path = self._rt_rec_path()
+                self._rt_send(f"record={self.rt_rec_path}")
+            else:
+                self._rt_send("record=")
+        elif self.rt_rec_on:
+            try:
+                self.rt_note.configure(
+                    text="録音は変換開始と同時に始まります")
+            except Exception:
+                pass
+
     def _rt_start(self):
         if self.rt_proc or self.proc:
             return
@@ -2565,9 +3977,22 @@ class App(_Base):
                                 "デバイスを読み込み中です。少し待ってね")
             self._rt_refresh_devices()
             return
-        in_idx = self.rt_dev_map.get(self.rt_in_dev)
         out_idx = self.rt_dev_map.get(self.rt_out_dev)
-        if in_idx is None or out_idx is None:
+        in_idx = self.rt_dev_map.get(self.rt_in_dev)
+        app_pid = None
+        if self.rt_source == "app":
+            app_pid = self._rt_resolve_app_pid()
+            if app_pid is None:
+                messagebox.showinfo(
+                    "VOXFORGE",
+                    "選んだアプリが見つかりません。"
+                    "アプリを起動してから「更新」してね")
+                return
+            if out_idx is None:
+                messagebox.showinfo("VOXFORGE",
+                                    "出力デバイスを選んでね")
+                return
+        elif in_idx is None or out_idx is None:
             messagebox.showinfo("VOXFORGE",
                                 "入力と出力のデバイスを選んでね")
             return
@@ -2576,10 +4001,14 @@ class App(_Base):
                "--index-rate", str(self.rt_index_rate),
                "--protect", str(self.rt_protect),
                "--gate", str(self.rt_gate),
+               "--gain-db", str(self.rt_gain_db),
                "--block", str(self.rt_block),
                "--device", self.process_device,
-               "--input-device", str(in_idx),
                "--output-device", str(out_idx)]
+        if app_pid is not None:
+            cmd += ["--app-pid", str(app_pid)]
+        else:
+            cmd += ["--input-device", str(in_idx)]
         if index:
             cmd += ["--index", index]
         mon_idx = self.rt_dev_map.get(self.rt_mon_dev) \
@@ -2597,9 +4026,15 @@ class App(_Base):
                 "VOXFORGE", _wrap_error(f"起動に失敗しました: {e}"))
             return
         self.rt_proc = proc
+        self.rt_end_msg = ""
         self.rt_bypass = False
         self.rt_stopping_at = None
         self.rt_active_model = self.rt_model
+        self.rt_active_in = self.rt_in_dev
+        self.rt_active_out = self.rt_out_dev
+        self.rt_active_source = self.rt_source
+        self.rt_pending_in = None
+        self.rt_pending_out = None
         self.rt_pending_model = None
         self.rt_active_mon = self.rt_mon_dev
         self.rt_pending_mon = None
@@ -2609,12 +4044,8 @@ class App(_Base):
             text="起動中…（モデルの読み込みに少し時間がかかります）")
         self.status_label.configure(text="リアルタイム変換を起動中…")
         self.start_btn.configure(text="変換を停止", state="normal")
-        # モデルとモニターのメニューは変換中も有効 (切り替えられる)。
-        for w in (self.rt_in_menu, self.rt_out_menu, self.rt_dev_btn):
-            try:
-                w.configure(state="disabled")
-            except Exception:
-                pass
+        # 入力/出力/アプリ/モデル/モニターは変換中も操作できる
+        # (エンジン側でライブ切替する) ので無効化しない。
 
     def _rt_reader(self, proc):
         try:
@@ -2641,6 +4072,8 @@ class App(_Base):
         self.rt_pending_model = None
         self.rt_active_mon = ""
         self.rt_pending_mon = None
+        self.rt_pending_in = None
+        self.rt_pending_out = None
         self.rt_device_actual = ""
         try:
             self.rt_level_bar.set(0)
@@ -2660,9 +4093,18 @@ class App(_Base):
             self.status_label.configure(text="待機中")
             if self.mode == "realtime":
                 self.start_btn.configure(text="変換開始", state="normal")
-            for w in (self.rt_model_menu, self.rt_in_menu,
-                      self.rt_out_menu, self.rt_mon_menu, self.rt_dev_btn):
+            _en = [self.rt_model_menu, self.rt_in_menu,
+                   self.rt_out_menu, self.rt_mon_menu,
+                   self.rt_dev_btn, self.rt_app_menu,
+                   self.rt_app_btn]
+            _en += list(getattr(self, "rt_src_buttons",
+                                {}).values())
+            for w in _en:
                 w.configure(state="normal")
+            if self.rt_end_msg:
+                self.rt_status_label.configure(
+                    text=self.rt_end_msg)
+                self.rt_end_msg = "" 
         except Exception:
             pass
 
@@ -2692,6 +4134,10 @@ class App(_Base):
                             self.rt_bypass_btn.configure(state="normal")
                         except Exception:
                             pass
+                        if self.rt_rec_on:
+                            self.rt_rec_path = self._rt_rec_path()
+                            self._rt_send(
+                                f"record={self.rt_rec_path}")
                     elif line.startswith("RT_BYPASS"):
                         self.rt_bypass = line.strip().endswith("1")
                         self._rt_paint_bypass_btn()
@@ -2756,6 +4202,51 @@ class App(_Base):
                                     text=f"変換中（推論 {ms} ms / "
                                          f"{int(self.rt_block * 1000)}"
                                          f" ms{dev}）")
+                    elif line.startswith("RT_OUTPUT_ERROR"):
+                        self.rt_pending_out = None
+                        self._rt_revert_dev_menu("out")
+                        self.rt_status_label.configure(
+                            text="出力の切り替えに失敗しました")
+                    elif line.startswith("RT_OUTPUT"):
+                        if self.rt_pending_out is not None:
+                            self.rt_active_out = \
+                                self.rt_pending_out
+                            self.rt_pending_out = None
+                        self.rt_status_label.configure(
+                            text="変換中")
+                    elif line.startswith("RT_INPUT_ERROR"):
+                        self.rt_pending_in = None
+                        self._rt_revert_dev_menu("in")
+                        self.rt_status_label.configure(
+                            text="入力の切り替えに失敗しました")
+                    elif line.startswith("RT_INPUT"):
+                        if self.rt_pending_in is not None:
+                            self.rt_active_in = self.rt_pending_in
+                            self.rt_pending_in = None
+                        self.rt_active_source = "mic"
+                        self.rt_status_label.configure(
+                            text="変換中")
+                    elif line.startswith("RT_APP "):
+                        self.rt_active_source = "app"
+                        self.rt_status_label.configure(
+                            text="変換中")
+                    elif line.startswith("RT_APP_END"):
+                        self.rt_end_msg = \
+                            "対象のアプリが終了しました"
+                    elif line.startswith("RT_REC_DONE"):
+                        _p = line[len("RT_REC_DONE "):].strip()
+                        try:
+                            self.rt_note.configure(
+                                text="録音を保存しました: "
+                                + os.path.basename(_p))
+                        except Exception:
+                            pass
+                    elif line.startswith("RT_REC "):
+                        try:
+                            self.rt_note.configure(
+                                text="入力を録音中…")
+                        except Exception:
+                            pass
                     elif line.startswith("RT_ERROR"):
                         if self.rt_proc:
                             messagebox.showerror(
@@ -2776,9 +4267,24 @@ class App(_Base):
             self.rt_stopping_at = None
         self.after(350, self._rt_poll)
 
+    # ---------- テーマ (2026-12-01 試作) ----------
+    def _paint_theme_chips(self):
+        cur = self.settings.get("theme", "normal")
+        for v, b in getattr(self, "theme_buttons", {}).items():
+            self._chip(b, v == cur)
+
+    def _set_theme(self, v):
+        self.settings["theme"] = v
+        save_settings(self.settings)
+        self._paint_theme_chips()
+
     # ---------- 設定ダイアログ (v1.6.4) ----------
     def _open_settings(self):
-        """右上の「⚙ 設定」。通知設定と追加セットアップの入口を置く。"""
+        """設定は別ウィンドウではなく、メニュー内の設定ビューで開く。"""
+        self._set_mode("settings")
+
+    def _open_settings_dialog(self):
+        """(旧) 設定ダイアログ。現在は使わない。"""
         dlg = getattr(self, "_settings_dlg", None)
         if dlg is not None:
             try:
@@ -2805,8 +4311,8 @@ class App(_Base):
         self.chime_buttons = {}
         for cv, cl in ((True, "鳴らす"), (False, "鳴らさない")):
             b = ctk.CTkButton(cbtns, text=cl, width=110, height=36,
-                              corner_radius=18, fg_color="#454545",
-                              border_color="#5F5F5F", border_width=2,
+                              corner_radius=18, fg_color=BTN_BG,
+                              border_color=BTN_BORDER, border_width=2,
                               command=lambda v=cv: self._set_chime(v))
             b.pack(side="left", padx=3)
             self.chime_buttons[cv] = b
@@ -2827,8 +4333,8 @@ class App(_Base):
         self.device_buttons = {}
         for dv, dl in (("cuda", "GPU（速い）"), ("cpu", "CPU")):
             b = ctk.CTkButton(dbtns2, text=dl, width=110, height=36,
-                              corner_radius=18, fg_color="#454545",
-                              border_color="#5F5F5F", border_width=2,
+                              corner_radius=18, fg_color=BTN_BG,
+                              border_color=BTN_BORDER, border_width=2,
                               command=lambda v=dv: self._rt_set_device(v))
             b.pack(side="left", padx=3)
             self.device_buttons[dv] = b
@@ -2846,7 +4352,8 @@ class App(_Base):
             anchor="w", padx=18, pady=(0, 4))
         self._hk_labels = {}
         for hk_key, hk_title in (
-                ("bypass", "変換 ⇔ 素の声 の切替"),
+                ("menu", "メニューの表示 / 非表示"),
+                ("bypass", "素の声（変換しない）に切替"),
                 ("rt", "リアルタイム変換の開始 / 停止")):
             hrow = ctk.CTkFrame(dlg, fg_color=BG)
             hrow.pack(anchor="w", padx=18, pady=(0, 4), fill="x")
@@ -2901,9 +4408,14 @@ class App(_Base):
         if selected:
             btn.configure(fg_color=ACCENT, text_color="#FFFFFF", border_color=ACCENT)
         else:
-            btn.configure(fg_color="#454545", text_color=TEXT, border_color="#5F5F5F")
+            btn.configure(fg_color=BTN_BG, text_color=TEXT, border_color=BTN_BORDER)
 
     def _set_mode(self, key):
+        if key == "settings":
+            # 設定はモードではなくビュー (保存しない・RTも止めない)
+            self.mode = "settings"
+            self._apply_mode()
+            return
         if key not in [m[0] for m in MODES]:
             return  # 廃止したモードは選べない (プリセット経由でも落とさない)
         if key != "realtime" and self.rt_proc:
@@ -2915,10 +4427,38 @@ class App(_Base):
 
     def _apply_mode(self):
         for key, b in self.mode_buttons.items():
-            if key == self.mode:
-                b.configure(border_color=ACCENT, fg_color="#2F4A66")
+            if THEME == "mod":
+                if key == self.mode:
+                    b.configure(fg_color=ACCENT, text_color="#04222B")
+                else:
+                    b.configure(fg_color=PANEL, text_color=TEXT)
+            elif key == self.mode:
+                b.configure(border_color=ACCENT, fg_color=SEL_BG)
             else:
                 b.configure(border_color=BORDER, fg_color=PANEL)
+        if THEME == "mod":
+            self.step1_label.pack_forget()
+            self.step2_label.pack_forget()
+            try:
+                _sz = (600, 740)
+                if self.winfo_viewable():
+                    _y = max(0, (self.winfo_screenheight()
+                                 - _sz[1]) // 2 - 30)
+                    self.geometry(
+                        f"{_sz[0]}x{_sz[1]}"
+                        f"+{self.winfo_x()}+{_y}")
+                else:
+                    self.geometry(f"{_sz[0]}x{_sz[1]}")
+            except Exception:
+                pass
+            self._refresh_model_menus()
+            _sb = getattr(self, "settings_row_btn", None)
+            if _sb is not None:
+                if self.mode == "settings":
+                    _sb.configure(fg_color=ACCENT,
+                                  text_color="#04222B")
+                else:
+                    _sb.configure(fg_color=PANEL, text_color=TEXT)
         self._set_key(self.key_shift)
         self._set_fmt(self.fmt)
         self._set_sep_quality(self.sep_shifts)
@@ -2949,36 +4489,55 @@ class App(_Base):
             self.fmt_note.configure(text="学習では保存形式は使いません")
         else:
             self.train_panel.pack_forget()
+        if self.mode == "settings":
+            self.settings_panel.pack(fill="x", pady=(0, 12))
+        else:
+            self.settings_panel.pack_forget()
         # カスタム設定は学習・リアルタイム変換では使わないので隠す
-        if self.mode in ("train", "realtime"):
+        if self.mode in ("train", "realtime", "settings"):
             self.custom_panel.pack_forget()
         else:
             self.custom_panel.pack(fill="x")
         # 左列が空になるモードでは列ごと隠して、右側のパネルに横幅を
         # 譲る (v1.6.5 UI見直し: 余白の割にボタンが画面に入らない問題)
-        if self.mode in ("train", "realtime"):
+        if self.mode in ("train", "realtime", "settings"):
             self.center_col_b.pack_forget()
         else:
-            self.center_col_b.pack(side="left", fill="y", padx=(0, 5),
-                                   before=self.right_col)
-        # リアルタイム変換ではファイル選択 (STEP 1) を隠す
-        if self.mode == "realtime":
-            self.step1_label.configure(
-                text="1  リアルタイム変換（ファイルは不要です）")
+            if THEME == "mod":
+                self.center_col_b.pack(side="top", fill="x",
+                                       pady=(0, 4),
+                                       before=self.right_col)
+            else:
+                self.center_col_b.pack(side="left", fill="y",
+                                       padx=(0, 5),
+                                       before=self.right_col)
+        # リアルタイム変換・設定ではファイル選択 (STEP 1) を隠す
+        if self.mode in ("realtime", "settings"):
+            if self.mode == "realtime":
+                self.step1_label.configure(
+                    text="1  リアルタイム変換（ファイルは不要です）")
             self.drop_frame.pack_forget()
             self.file_label.pack_forget()
         else:
             self.step1_label.configure(text="1  ファイルを選ぶ")
-            self.drop_frame.pack(fill="x", pady=(0, 4),
-                                 before=self.step2_label)
-            self.file_label.pack(fill="x", pady=(0, 6),
-                                 before=self.step2_label)
+            self.drop_frame.pack(fill="x", pady=(0, 2),
+                                 before=self.center_col_b.master)
+            self.file_label.pack(fill="x", pady=(0, 2),
+                                 before=self.center_col_b.master)
         try:
-            self.start_btn.configure(
-                text="学習スタート" if self.mode == "train"
-                else "変換を停止" if self.rt_proc
-                else "変換開始" if self.mode == "realtime"
-                else "変換スタート")
+            if self.mode == "settings":
+                self.start_btn.configure(text="設定",
+                                         state="disabled")
+            else:
+                _was_settings = (
+                    self.start_btn.cget("text") == "設定")
+                self.start_btn.configure(
+                    text="学習スタート" if self.mode == "train"
+                    else "変換を停止" if self.rt_proc
+                    else "変換開始" if self.mode == "realtime"
+                    else "変換スタート")
+                if _was_settings:
+                    self.start_btn.configure(state="normal")
         except Exception:
             pass
         self._refresh_train_note()
@@ -3132,7 +4691,7 @@ class App(_Base):
 
     # ---------- 変換エンジン切替 (Seed-VC / 学習モデル RVC) ----------
     def _set_sing_engine(self, v):
-        self.sing_engine = v if v in ("seedvc", "rvc") else "seedvc"
+        self.sing_engine = "rvc"  # Seed-VC 廃止のため常に RVC
         self.settings["sing_engine"] = self.sing_engine
         save_settings(self.settings)
         self._apply_sing_engine()
@@ -3163,13 +4722,13 @@ class App(_Base):
                     # 要求するので、RVC では隠して読み上げ欄の場所を空ける
                     self.compare_results.pack_forget()
                 if getattr(self, "tts_panel", None) is not None:
-                    self.tts_panel.pack(fill="x", padx=14, pady=(2, 8))
+                    self.tts_panel.pack_forget()  # 読み上げは廃止
                 self.rvc_row2.pack(fill="x", padx=14, pady=(0, 4),
                                    after=self.engine_row)
                 self.rvc_note.pack(anchor="w", padx=14, pady=(0, 4),
                                    after=self.rvc_row2)
                 self.vc_desc_label.configure(
-                    text="学習した声のモデルで、元の歌い方そのままに声を変えます。歌詞は元のまま変わりません。キーは選んだモデルの声の高さに自動で合います。")
+                    text="学習モデルで、元の歌い方そのままに声を変えます。")
             else:
                 self.rvc_row2.pack_forget()
                 self.rvc_note.pack_forget()
@@ -3204,6 +4763,16 @@ class App(_Base):
             pass
         self._refresh_rvc_note()
         self._refresh_tts_note()
+        # Seed-VC 廃止に伴い、エンジン切替・冒頭30秒/聴き比べの
+        # ボタン列・テキスト読み上げは二度と表示しない (pack の
+        # アンカーに使われるので、並び替えが終わった最後に隠す)
+        for _attr in ("engine_row", "vc_btn_row", "tts_panel"):
+            _w = getattr(self, _attr, None)
+            if _w is not None:
+                try:
+                    _w.pack_forget()
+                except Exception:
+                    pass
 
     def _refresh_tts_note(self):
         """読み上げ欄の下の案内文を、VOICEVOX の有無で切り替える。"""
@@ -3238,9 +4807,44 @@ class App(_Base):
                         text="RVC の実行環境が見つかりません（この PC では使えません）")
             else:
                 note.configure(
-                    text="学習した声で変換します。「速さ・きれいさ」などの設定は使いません")
+                    text="学習した声で変換します")
         except Exception:
             pass
+
+    def _refresh_model_menus(self):
+        """モデルフォルダを再スキャンして、歌わせる/RT 両方の
+        モデルプルダウンを作り直す (選択は維持)。"""
+        try:
+            self.rvc_models = scan_rvc_models()
+        except Exception:
+            return
+        self._rebuild_rvc_menu()
+        try:
+            vals = [m["display"] for m in self.rvc_models]
+            cur = next((m["display"] for m in self.rvc_models
+                        if m["name"] == self.rt_model), None)
+            if vals:
+                self.rt_model_menu.configure(values=vals,
+                                             state="normal")
+                if cur:
+                    self.rt_model_menu.set(cur)
+            else:
+                self.rt_model_menu.configure(
+                    values=["（モデルがありません）"],
+                    state="disabled")
+        except Exception:
+            pass
+
+    def _model_watch_poll(self):
+        """モデルフォルダの変化を4秒ごとに見る (追加されたら
+        プルダウンへ自動反映)。"""
+        try:
+            names = {m["name"] for m in scan_rvc_models()}
+            if names != {m["name"] for m in self.rvc_models}:
+                self._refresh_model_menus()
+        except Exception:
+            pass
+        self.after(4000, self._model_watch_poll)
 
     def _rebuild_rvc_menu(self):
         self._rvc_label2name = {m["display"]: m["name"]
@@ -3641,9 +5245,9 @@ class App(_Base):
             self.input_paths = files
             self.batch_total = len(files)
             self.file_label.configure(
-                text=f"まとめて変換: {len(files)}ファイル"
-                     f"（1件目: {_ellipsis_mid(os.path.basename(files[0]), 40)}）",
-                text_color=TEXT)
+                text=f"{_ellipsis_mid(os.path.basename(files[0]), 40)}"
+                     f" Load +{len(files) - 1}",
+                text_color=GREEN)
 
     def _set_input(self, path):
         self.input_path = path
@@ -3657,12 +5261,8 @@ class App(_Base):
         except Exception:
             pass
         name = _ellipsis_mid(os.path.basename(path), 44)
-        try:
-            size = os.path.getsize(path) / (1024 * 1024)
-            label = f"選択中: {name}（{size:.1f} MB）"
-        except Exception:
-            label = f"選択中: {name}"
-        self.file_label.configure(text=label, text_color=TEXT)
+        self.file_label.configure(text=f"{name} Load",
+                                  text_color=GREEN)
         # 長さ・形式を裏で調べてラベルに足す (軽い probe)
         self._probe_token += 1
         threading.Thread(target=self._probe_thread,
@@ -3863,6 +5463,8 @@ class App(_Base):
         if dlg is not None:
             try:
                 if dlg.winfo_exists():
+                    if getattr(self, "always_on_top", False):
+                        dlg.attributes("-topmost", True)
                     dlg.lift()
                     dlg.focus_force()
                     return
@@ -3879,8 +5481,76 @@ class App(_Base):
         dlg.title("追加セットアップ")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
-        self._label(dlg, "⚙ 追加セットアップ", 17, "bold").pack(
-            anchor="w", padx=18, pady=(14, 2))
+        if THEME == "mod":
+            dlg.overrideredirect(True)
+            _ss = ctk.CTkFrame(dlg, fg_color=PANEL,
+                               corner_radius=0, height=30)
+            _ss.pack(fill="x")
+            _ss.pack_propagate(False)
+            _stl = self._label(_ss, "追加セットアップ", 13, "bold")
+            _stl.pack(side="left", padx=(10, 0), pady=4)
+            _sx = ctk.CTkButton(
+                _ss, text="✕", width=30, height=22, corner_radius=0,
+                fg_color=PANEL, hover_color=BORDER,
+                text_color=TEXT, command=dlg.destroy)
+            _sx.pack(side="right", padx=(0, 6), pady=4)
+            self.fonts.append((_sx, 12, "bold"))
+            _sdd = {"x": 0, "y": 0}
+
+            def _sd_start(e):
+                _sdd["x"] = e.x_root - dlg.winfo_x()
+                _sdd["y"] = e.y_root - dlg.winfo_y()
+
+            def _sd_move(e):
+                dlg.geometry(
+                    f"+{e.x_root - _sdd['x']}"
+                    f"+{e.y_root - _sdd['y']}")
+
+            for _w in (_ss, _stl):
+                _w.bind("<Button-1>", _sd_start)
+                _w.bind("<B1-Motion>", _sd_move)
+            if getattr(self, "always_on_top", False):
+                try:
+                    dlg.attributes("-topmost", True)
+                    dlg.lift()
+                except Exception:
+                    pass
+            _sdrag = {"on": False}
+
+            def _sd_maybe(e):
+                try:
+                    import customtkinter as _c
+                    blocked = (_c.CTkButton, _c.CTkSlider,
+                               _c.CTkEntry, _c.CTkOptionMenu,
+                               _c.CTkCheckBox, _c.CTkRadioButton,
+                               _c.CTkSwitch, _c.CTkTextbox,
+                               _c.CTkSegmentedButton)
+                    w = e.widget
+                    depth = 0
+                    while w is not None and depth < 8:
+                        if isinstance(w, blocked):
+                            return
+                        w = getattr(w, "master", None)
+                        depth += 1
+                    _sdrag["on"] = True
+                    _sd_start(e)
+                except Exception:
+                    pass
+
+            def _sd_motion(e):
+                if _sdrag["on"]:
+                    _sd_move(e)
+
+            def _sd_end(e):
+                _sdrag["on"] = False
+
+            dlg.bind("<Button-1>", _sd_maybe, add="+")
+            dlg.bind("<B1-Motion>", _sd_motion, add="+")
+            dlg.bind("<ButtonRelease-1>", _sd_end, add="+")
+        else:
+            self._label(dlg, "⚙ 追加セットアップ", 17,
+                        "bold").pack(anchor="w", padx=18,
+                                     pady=(14, 2))
         if not setup_available():
             self._label(
                 dlg,
@@ -3920,7 +5590,7 @@ class App(_Base):
                 btn = ctk.CTkButton(
                     brow, text="インストール", width=250, height=36,
                     corner_radius=18, fg_color=BLUE, text_color="#FFFFFF",
-                    hover_color="#6395C9",
+                    hover_color=HOVER_BLUE,
                     font=ctk.CTkFont(size=14, weight="bold"),
                     command=lambda g=group: self._start_setup_group(g))
                 btn.pack(side="right")
@@ -3934,7 +5604,7 @@ class App(_Base):
         self._setup_status_label.pack(anchor="w", padx=18, pady=(8, 0))
         self._setup_bar = ctk.CTkProgressBar(
             dlg, height=14, corner_radius=7, progress_color=ACCENT,
-            fg_color="#454545")
+            fg_color=BTN_BG)
         self._setup_bar.set(0)
         if setup_available():
             self._setup_bar.pack(fill="x", padx=18, pady=(4, 0))
@@ -3944,7 +5614,7 @@ class App(_Base):
         btnrow.pack(fill="x", padx=18, pady=(12, 16))
         closeb = ctk.CTkButton(
             btnrow, text="閉じる", width=130, height=40, corner_radius=20,
-            fg_color="#454545", border_color="#5F5F5F", border_width=2,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
             font=ctk.CTkFont(size=14, weight="bold"),
             command=dlg.destroy)
         closeb.pack(side="right")
@@ -3977,7 +5647,7 @@ class App(_Base):
                     ui["status"].configure(text="導入済み",
                                            text_color=GREEN)
                     ui["btn"].configure(text="導入済み", state="disabled",
-                                        fg_color="#454545",
+                                        fg_color=BTN_BG,
                                         text_color=SUB)
                     ui["fail"].configure(text="")
                 elif any(flags):
@@ -4275,6 +5945,8 @@ class App(_Base):
         return ["--key", str(self.key_shift)]
 
     def _start(self):
+        if self.mode == "settings":
+            return
         if self.mode == "realtime":
             if self.rt_proc:
                 self._rt_stop()
@@ -4349,6 +6021,9 @@ class App(_Base):
             self.start_btn.configure(state="disabled", text="学習中…")
             self.progress.set(0)
             self.result_label.configure(text="")
+            _rr = getattr(self, "result_row", None)
+            if _rr is not None and _rr.winfo_manager():
+                _rr.pack_forget()
             self.status_label.configure(text="学習をはじめます…")
 
     def _launch_main(self):
@@ -4382,6 +6057,9 @@ class App(_Base):
             self.start_btn.configure(state="disabled", text="変換中…")
             self.progress.set(0)
             self.result_label.configure(text="")
+            _rr = getattr(self, "result_row", None)
+            if _rr is not None and _rr.winfo_manager():
+                _rr.pack_forget()
             if self.batch_total:
                 idx = self.batch_total - len(self.batch_queue)
                 self.batch_index = idx
@@ -4517,22 +6195,22 @@ class App(_Base):
             cb = ctk.CTkCheckBox(
                 dlg, text=c["label"], variable=v,
                 font=ctk.CTkFont(size=14),
-                fg_color=ACCENT, hover_color="#6395C9",
+                fg_color=ACCENT, hover_color=HOVER_BLUE,
                 text_color=TEXT, corner_radius=8)
             cb.pack(anchor="w", padx=22, pady=3)
         btnrow = ctk.CTkFrame(dlg, fg_color=BG)
         btnrow.pack(fill="x", padx=18, pady=(12, 16))
         startb = ctk.CTkButton(
             btnrow, text="聴き比べスタート", width=190, height=42,
-            fg_color=BLUE, text_color="#FFFFFF", hover_color="#6395C9",
+            fg_color=BLUE, text_color="#FFFFFF", hover_color=HOVER_BLUE,
             corner_radius=20, font=ctk.CTkFont(size=15, weight="bold"),
             command=lambda: self._start_compare(dlg, choices, vars_))
         startb.pack(side="left")
         self.fonts.append((startb, 15, "bold"))
         cancelb = ctk.CTkButton(
             btnrow, text="やめる", width=110, height=42,
-            corner_radius=20, fg_color="#454545",
-            border_color="#5F5F5F", border_width=2,
+            corner_radius=20, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=2,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=dlg.destroy)
         cancelb.pack(side="left", padx=(8, 0))
@@ -4609,7 +6287,7 @@ class App(_Base):
             b = ctk.CTkButton(
                 row, text="▶", width=52, height=32, corner_radius=16,
                 fg_color=BLUE, text_color="#FFFFFF",
-                hover_color="#6395C9",
+                hover_color=HOVER_BLUE,
                 font=ctk.CTkFont(size=13, weight="bold"),
                 command=lambda pp=p: self._play(pp, loop=False))
             b.pack(side="left")
@@ -5064,11 +6742,8 @@ class App(_Base):
                                 fmtname = (codec or os.path.splitext(
                                     name)[1].lstrip(".")).upper()
                                 self.file_label.configure(
-                                    text=f"選択中: {name}（{size:.1f} MB"
-                                         f" ・ {int(dur) // 60}:"
-                                         f"{int(dur) % 60:02d}"
-                                         f" ・ {fmtname}）",
-                                    text_color=TEXT)
+                                    text=f"{name} Load",
+                                    text_color=GREEN)
                     except Exception:
                         pass
                 elif line.startswith("STATUS "):
@@ -5124,11 +6799,17 @@ class App(_Base):
                         self.result_label.configure(
                             text=(cur + "\n" if cur else "できたよ：\n") +
                             os.path.basename(path))
+                        _rr = getattr(self, "result_row", None)
+                        if _rr is not None and not _rr.winfo_manager():
+                            _rr.pack(fill="x", padx=10, pady=(1, 3))
                     else:
                         cur = self.result_label.cget("text")
                         self.result_label.configure(
                             text=(cur + "\n" if cur else "できたよ：\n") +
                             os.path.basename(path))
+                        _rr = getattr(self, "result_row", None)
+                        if _rr is not None and not _rr.winfo_manager():
+                            _rr.pack(fill="x", padx=10, pady=(1, 3))
                 elif line.startswith("ERROR "):
                     self.job_error = True
                     self.status_label.configure(text="エラー")
