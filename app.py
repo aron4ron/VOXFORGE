@@ -40,11 +40,12 @@ else:
 VENV_PY = os.path.join(BASE, "venv", "Scripts", "python.exe")
 ENGINE = os.path.join(BASE, "engine.py")
 RT_ENGINE = os.path.join(BASE, "rt_engine.py")
+REC_ENGINE = os.path.join(BASE, "rec_engine.py")
 OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -222,6 +223,7 @@ MODES = [
     ("zunda", "声を変えて歌わせる", "好きな声で歌わせる"),
     ("train", "声のモデルを学習する", "録音から声のモデルを作る"),
     ("realtime", "リアルタイム変換", "マイクの声をその場で変換"),
+    ("record", "録音", "入力した音声をそのまま保存"),
 ]
 # ウィンドウの高さ。文字 1.0倍固定で
 # 実測した必要高さ: 分離 723 / 歌わせる RVC 863 / 歌わせる Seed-VC 914
@@ -649,6 +651,17 @@ class App(_Base):
         self.rt_app_map = {}
         self.rt_rec_on = False
         self.rt_rec_path = ""
+        # 録音モード (v27)
+        self.rec_source = str(self.settings.get("rec_source", "mic"))
+        self.rec_in_dev = str(self.settings.get("rec_in_dev", ""))
+        self.rec_app_exe = str(self.settings.get("rec_app_exe", ""))
+        self.rec_format = str(self.settings.get("rec_format", "wav"))
+        if self.rec_format not in ("wav", "mp3", "flac"):
+            self.rec_format = "wav"
+        self.rec_proc = None
+        self.rec_queue = queue.Queue()
+        self.rec_app_map = {}
+        self.rec_out_path = ""
         self.rt_end_msg = "" 
         try:
             self.rt_gain_db = float(
@@ -1726,6 +1739,7 @@ class App(_Base):
         # --- 右: リアルタイム変換 (v1.6.4、リアルタイム変換モード時) ---
         if THEME == "mod":
             self._build_rt_mod(col_c)
+            self._build_record_mod(col_c)
             self._build_settings_panel(col_c)
         else:
             self.rt_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
@@ -2616,15 +2630,6 @@ class App(_Base):
         self.fonts.append((self.rt_bypass_btn, 12, "bold"))
 
         hair()
-        f = row("入力を録音")
-        self.rt_rec_btn = ctk.CTkButton(
-            f, text="● OFF", width=132, height=22, corner_radius=0,
-            fg_color=PANEL2, text_color=STATUS_RED,
-            command=self._rt_toggle_rec)
-        self.rt_rec_btn.pack(side="right")
-        self.fonts.append((self.rt_rec_btn, 12, "bold"))
-
-        hair()
         f = row("ボイスプリセット")
         self.rt_preset_btns = ctk.CTkFrame(f, fg_color=PANEL2)
         self.rt_preset_btns.pack(side="left", fill="x", expand=True)
@@ -2738,6 +2743,15 @@ class App(_Base):
         self.rt_in_menu.configure(values=ins)
         self.rt_out_menu.configure(values=outs)
         self.rt_mon_menu.configure(values=["なし"] + outs)
+        try:
+            self.rec_in_menu.configure(values=ins)
+            _rsel = self.rec_in_dev if self.rec_in_dev in ins \
+                else self.rt_in_dev if self.rt_in_dev in ins \
+                else ins[0]
+            self.rec_in_menu.set(_rsel)
+            self.rec_in_dev = _rsel
+        except Exception:
+            pass
 
         def pick(saved, choices, prefer=None, default_idx=None):
             if saved in choices:
@@ -3953,6 +3967,332 @@ class App(_Base):
             except Exception:
                 pass
 
+
+    # ---------- 録音モード (v27: Suzu 依頼で独立モード化) ----------
+    def _build_record_mod(self, parent):
+        P = self.record_panel = ctk.CTkFrame(
+            parent, fg_color=PANEL2, border_color=BORDER,
+            border_width=1, corner_radius=0)
+        hdr = ctk.CTkFrame(P, fg_color=PANEL2)
+        hdr.pack(fill="x", padx=10, pady=(6, 2))
+        self._label(hdr, "録音", 13, "bold").pack(side="left")
+        self.rec_status_label = self._label(
+            hdr, "待機中", 11, "bold", ACCENT)
+        self.rec_status_label.pack(side="right")
+
+        def hair():
+            ctk.CTkFrame(P, fg_color=BORDER, height=1).pack(
+                fill="x", padx=6)
+
+        def row(title):
+            f = ctk.CTkFrame(P, fg_color=PANEL2)
+            f.pack(fill="x", padx=10, pady=2)
+            self._label(f, title, 11, "normal", TEXT, width=118,
+                        anchor="w").pack(side="left")
+            return f
+
+        self._label(
+            P, "マイクやアプリの音を、そのままファイルに保存します。"
+               "声モデルの学習素材づくりにも使えます。",
+            11, "normal", SUB, wraplength=420).pack(
+            anchor="w", padx=10, pady=(0, 2))
+        hair()
+        f = row("入力元")
+        self.rec_src_buttons = {}
+        for _v, _t in (("mic", "マイク"), ("app", "アプリ")):
+            _b = ctk.CTkButton(
+                f, text=_t, width=76, height=22, corner_radius=0,
+                fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=1,
+                command=lambda vv=_v: self._rec_set_source(vv))
+            _b.pack(side="left", padx=2)
+            self.rec_src_buttons[_v] = _b
+            self.fonts.append((_b, 12, "bold"))
+        hair()
+        f = row("マイク（入力）")
+        self.rec_mic_row = f
+        self.rec_in_menu = ctk.CTkOptionMenu(
+            f, values=["（読み込み中…）"], height=24, corner_radius=0,
+            fg_color=ENTRY_BG, button_color=BTN_BG,
+            command=self._rec_set_dev)
+        self.rec_in_menu.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.rec_in_menu, 11, "normal"))
+        f = row("アプリ（音声）")
+        self.rec_app_row = f
+        self.rec_app_menu = ctk.CTkOptionMenu(
+            f, values=["（アプリがありません）"], height=24,
+            corner_radius=0, fg_color=ENTRY_BG, button_color=BTN_BG,
+            command=self._rec_set_app)
+        self.rec_app_menu.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.rec_app_menu, 11, "normal"))
+        self.rec_app_btn = ctk.CTkButton(
+            f, text="更新", width=52, height=24, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._rec_refresh_apps)
+        self.rec_app_btn.pack(side="left", padx=(6, 0))
+        self.fonts.append((self.rec_app_btn, 11, "bold"))
+        hair()
+        f = row("ファイル形式")
+        self.rec_fmt_row = f
+        self.rec_fmt_buttons = {}
+        for _v, _t in (("wav", "WAV"), ("mp3", "MP3"),
+                       ("flac", "FLAC")):
+            _b = ctk.CTkButton(
+                f, text=_t, width=64, height=22, corner_radius=0,
+                fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=1,
+                command=lambda vv=_v: self._rec_set_format(vv))
+            _b.pack(side="left", padx=2)
+            self.rec_fmt_buttons[_v] = _b
+            self.fonts.append((_b, 12, "bold"))
+        hair()
+        self._label(
+            P, "保存先は出力フォルダ（ファイル名は「録音_日時」）",
+            11, "normal", SUB, wraplength=420).pack(
+            anchor="w", padx=10, pady=(2, 6))
+        self._rec_set_source(self.rec_source)
+        self._rec_set_format(self.rec_format)
+
+    def _rec_set_source(self, src):
+        self.rec_source = src
+        self.settings["rec_source"] = src
+        save_settings(self.settings)
+        for v, b in getattr(self, "rec_src_buttons", {}).items():
+            try:
+                b.configure(
+                    fg_color=ACCENT if v == src else BTN_BG,
+                    text_color="#04222B" if v == src else TEXT)
+            except Exception:
+                pass
+        mic_row = getattr(self, "rec_mic_row", None)
+        app_row = getattr(self, "rec_app_row", None)
+        fmt_row = getattr(self, "rec_fmt_row", None)
+        kw = {"fill": "x", "padx": 10, "pady": 2}
+        if fmt_row is not None:
+            kw["before"] = fmt_row
+        try:
+            if src == "app":
+                if mic_row is not None:
+                    mic_row.pack_forget()
+                if app_row is not None:
+                    app_row.pack(**kw)
+                self._rec_refresh_apps()
+            else:
+                if app_row is not None:
+                    app_row.pack_forget()
+                if mic_row is not None:
+                    mic_row.pack(**kw)
+        except Exception:
+            pass
+
+    def _rec_refresh_apps(self):
+        apps = self._rt_list_apps()
+        self.rec_app_map = {a["label"]: a for a in apps}
+        labels = [a["label"] for a in apps]
+        try:
+            self.rec_app_menu.configure(
+                values=labels or ["（アプリがありません）"])
+            sel = next((a["label"] for a in apps
+                        if a["exe"].lower()
+                        == self.rec_app_exe.lower()), None)
+            if sel:
+                self.rec_app_menu.set(sel)
+            elif labels:
+                self.rec_app_menu.set(labels[0])
+                self.rec_app_exe = apps[0]["exe"]
+        except Exception:
+            pass
+
+    def _rec_set_app(self, label):
+        a = self.rec_app_map.get(label)
+        if a:
+            self.rec_app_exe = a["exe"]
+            self.settings["rec_app_exe"] = a["exe"]
+            save_settings(self.settings)
+
+    def _rec_resolve_app_pid(self):
+        if not self.rec_app_exe:
+            return None
+        for a in self._rt_list_apps():
+            if a["exe"].lower() == self.rec_app_exe.lower():
+                return a["pid"]
+        return None
+
+    def _rec_set_dev(self, display):
+        self.rec_in_dev = display
+        self.settings["rec_in_dev"] = display
+        save_settings(self.settings)
+
+    def _rec_set_format(self, fmt):
+        self.rec_format = fmt
+        self.settings["rec_format"] = fmt
+        save_settings(self.settings)
+        for v, b in getattr(self, "rec_fmt_buttons", {}).items():
+            try:
+                b.configure(
+                    fg_color=ACCENT if v == fmt else BTN_BG,
+                    text_color="#04222B" if v == fmt else TEXT)
+            except Exception:
+                pass
+
+    def _rec_path(self):
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        if self.rec_source == "app" and self.rec_app_exe:
+            stem = self.rec_app_exe[:-4] \
+                if self.rec_app_exe.lower().endswith(".exe") \
+                else self.rec_app_exe
+            name = f"録音_{stem}_{stamp}.{self.rec_format}"
+        else:
+            name = f"録音_マイク_{stamp}.{self.rec_format}"
+        return os.path.join(OUTDIR, name)
+
+    def _rec_set_controls(self, enabled):
+        st = "normal" if enabled else "disabled"
+        for w in (getattr(self, "rec_in_menu", None),
+                  getattr(self, "rec_app_menu", None),
+                  getattr(self, "rec_app_btn", None)):
+            try:
+                if w is not None:
+                    w.configure(state=st)
+            except Exception:
+                pass
+        for d in (getattr(self, "rec_src_buttons", {}),
+                  getattr(self, "rec_fmt_buttons", {})):
+            for b in d.values():
+                try:
+                    b.configure(state=st)
+                except Exception:
+                    pass
+
+    def _rec_start(self):
+        if self.rec_proc or self.proc or self.rt_proc:
+            return
+        if not os.path.isfile(RVC_VENV_PY) \
+                or not os.path.isfile(REC_ENGINE):
+            messagebox.showinfo(
+                "VOXFORGE", "録音の実行環境が見つかりません")
+            return
+        out = self._rec_path()
+        cmd = [RVC_VENV_PY, REC_ENGINE, "--out", out,
+               "--format", self.rec_format]
+        if self.rec_source == "app":
+            pid = self._rec_resolve_app_pid()
+            if pid is None:
+                messagebox.showinfo(
+                    "VOXFORGE",
+                    "対象のアプリが見つかりません"
+                    "（起動してから録音してね）")
+                return
+            cmd += ["--app-pid", str(pid)]
+        else:
+            idx = self.rt_dev_map.get(self.rec_in_dev)
+            if idx is None:
+                messagebox.showinfo(
+                    "VOXFORGE", "マイクが選ばれていません")
+                return
+            cmd += ["--input-device", str(idx)]
+        try:
+            self.rec_proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace",
+                env=self._sub_env(),
+                creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception as e:
+            messagebox.showerror(
+                "VOXFORGE", f"録音を開始できませんでした: {e}")
+            self.rec_proc = None
+            return
+        self.rec_out_path = out
+        threading.Thread(target=self._rec_reader,
+                         daemon=True).start()
+        self._rec_set_controls(False)
+        try:
+            self.rec_status_label.configure(text="録音準備中…")
+            self.start_btn.configure(text="録音を停止")
+            self.status_label.configure(text="録音中")
+        except Exception:
+            pass
+        self.after(150, self._rec_poll)
+
+    def _rec_reader(self):
+        try:
+            for line in self.rec_proc.stdout:
+                self.rec_queue.put(line.rstrip("\n"))
+        except Exception:
+            pass
+
+    def _rec_send(self, s):
+        try:
+            if self.rec_proc and self.rec_proc.stdin:
+                self.rec_proc.stdin.write(s + "\n")
+                self.rec_proc.stdin.flush()
+        except Exception:
+            pass
+
+    def _rec_stop(self):
+        if self.rec_proc:
+            self._rec_send("stop")
+            try:
+                self.rec_status_label.configure(
+                    text="保存しています…")
+            except Exception:
+                pass
+
+    def _rec_poll(self):
+        if not self.rec_proc:
+            return
+        done_path = None
+        err = None
+        try:
+            while True:
+                line = self.rec_queue.get_nowait()
+                if line.startswith("REC_READY"):
+                    self.rec_status_label.configure(
+                        text="● 録音中 0:00")
+                elif line.startswith("REC_STAT"):
+                    try:
+                        sec = float(line.split("sec=")[1]
+                                    .split()[0])
+                        mm = int(sec) // 60
+                        ss = int(sec) % 60
+                        self.rec_status_label.configure(
+                            text=f"● 録音中 {mm}:{ss:02d}")
+                    except Exception:
+                        pass
+                elif line.startswith("REC_WARN"):
+                    self.rec_status_label.configure(
+                        text=line[len("REC_WARN "):].strip())
+                elif line.startswith("REC_ERROR"):
+                    err = line[len("REC_ERROR "):].strip()
+                elif line.startswith("REC_DONE"):
+                    done_path = line[len("REC_DONE "):].strip()
+        except queue.Empty:
+            pass
+        if err:
+            self.rec_status_label.configure(text="エラー: " + err)
+        if done_path is not None or self.rec_proc.poll() is not None:
+            self.rec_proc = None
+            self._rec_set_controls(True)
+            try:
+                self.start_btn.configure(text="録音開始")
+                if done_path:
+                    self.rec_status_label.configure(
+                        text="保存しました: "
+                        + os.path.basename(done_path))
+                    self.status_label.configure(
+                        text="録音を保存しました")
+                elif not err:
+                    self.rec_status_label.configure(text="待機中")
+            except Exception:
+                pass
+            try:
+                self._refresh_recent()
+            except Exception:
+                pass
+            return
+        self.after(150, self._rec_poll)
+
     def _rt_start(self):
         if self.rt_proc or self.proc:
             return
@@ -4134,10 +4474,6 @@ class App(_Base):
                             self.rt_bypass_btn.configure(state="normal")
                         except Exception:
                             pass
-                        if self.rt_rec_on:
-                            self.rt_rec_path = self._rt_rec_path()
-                            self._rt_send(
-                                f"record={self.rt_rec_path}")
                     elif line.startswith("RT_BYPASS"):
                         self.rt_bypass = line.strip().endswith("1")
                         self._rt_paint_bypass_btn()
@@ -4420,6 +4756,8 @@ class App(_Base):
             return  # 廃止したモードは選べない (プリセット経由でも落とさない)
         if key != "realtime" and self.rt_proc:
             self._rt_stop()  # モードを離れたらリアルタイム変換も止める
+        if key != "record" and getattr(self, "rec_proc", None):
+            self._rec_stop()  # モードを離れたら録音も止める
         self.mode = key
         self.settings["mode"] = key
         save_settings(self.settings)
@@ -4484,6 +4822,16 @@ class App(_Base):
             self.rt_panel.pack(fill="x", pady=(0, 12))
             if not self.rt_dev_loaded:
                 self._rt_refresh_devices()
+        _rp = getattr(self, "record_panel", None)
+        if _rp is not None:
+            if self.mode == "record":
+                _rp.pack(fill="x", pady=(0, 12))
+                if not self.rt_dev_loaded:
+                    self._rt_refresh_devices()
+                if self.rec_source == "app":
+                    self._rec_refresh_apps()
+            else:
+                _rp.pack_forget()
         if self.mode == "train":
             self.train_panel.pack(fill="x", pady=(0, 12))
             self.fmt_note.configure(text="学習では保存形式は使いません")
@@ -4494,13 +4842,13 @@ class App(_Base):
         else:
             self.settings_panel.pack_forget()
         # カスタム設定は学習・リアルタイム変換では使わないので隠す
-        if self.mode in ("train", "realtime", "settings"):
+        if self.mode in ("train", "realtime", "settings", "record"):
             self.custom_panel.pack_forget()
         else:
             self.custom_panel.pack(fill="x")
         # 左列が空になるモードでは列ごと隠して、右側のパネルに横幅を
         # 譲る (v1.6.5 UI見直し: 余白の割にボタンが画面に入らない問題)
-        if self.mode in ("train", "realtime", "settings"):
+        if self.mode in ("train", "realtime", "settings", "record"):
             self.center_col_b.pack_forget()
         else:
             if THEME == "mod":
@@ -4512,10 +4860,13 @@ class App(_Base):
                                        padx=(0, 5),
                                        before=self.right_col)
         # リアルタイム変換・設定ではファイル選択 (STEP 1) を隠す
-        if self.mode in ("realtime", "settings"):
+        if self.mode in ("realtime", "settings", "record"):
             if self.mode == "realtime":
                 self.step1_label.configure(
                     text="1  リアルタイム変換（ファイルは不要です）")
+            elif self.mode == "record":
+                self.step1_label.configure(
+                    text="1  録音（ファイルは不要です）")
             self.drop_frame.pack_forget()
             self.file_label.pack_forget()
         else:
@@ -4533,6 +4884,9 @@ class App(_Base):
                     self.start_btn.cget("text") == "設定")
                 self.start_btn.configure(
                     text="学習スタート" if self.mode == "train"
+                    else "録音を停止" if self.mode == "record"
+                    and getattr(self, "rec_proc", None)
+                    else "録音開始" if self.mode == "record"
                     else "変換を停止" if self.rt_proc
                     else "変換開始" if self.mode == "realtime"
                     else "変換スタート")
@@ -5952,6 +6306,12 @@ class App(_Base):
                 self._rt_stop()
             else:
                 self._rt_start()
+            return
+        if self.mode == "record":
+            if self.rec_proc:
+                self._rec_stop()
+            else:
+                self._rec_start()
             return
         if self.proc:
             return
