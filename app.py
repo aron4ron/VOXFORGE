@@ -44,7 +44,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "1.6.5"
+APP_VERSION = "1.6.6"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -622,6 +622,28 @@ class App(_Base):
         if self.process_device not in ("cuda", "cpu"):
             self.process_device = "cuda"
         self.rt_device_actual = ""   # エンジンが報告した実際の処理デバイス
+        self.rt_bypass = False       # 素の声パススルー中か (v1.6.6)
+        self.hotkey_bypass = str(self.settings.get("hotkey_bypass", ""))
+        self.hotkey_rt = str(self.settings.get("hotkey_rt", ""))
+        self.rt_presets = []
+        for _ent in self.settings.get("rt_presets", []) or []:
+            if isinstance(_ent, dict) and _ent.get("name") \
+                    and _ent.get("model"):
+                self.rt_presets.append({
+                    "name": str(_ent["name"]),
+                    "model": str(_ent["model"]),
+                    "pitch": int(_ent.get("pitch", 0)),
+                    "index_rate": float(_ent.get("index_rate", 0.75)),
+                    "protect": float(_ent.get("protect", 0.5)),
+                    "hotkey": str(_ent.get("hotkey", "")),
+                })
+        self.hotkey_queue = queue.Queue()
+        self._hk_actions = {}        # hotkey id -> (種別, 名前)
+        self._hk_tid = None          # ホットキー登録スレッドの ID
+        self._hk_thread_obj = None
+        self.material_info = None    # 学習素材チェックの結果 (v1.6.6)
+        self.material_warnings = []  # 学習素材チェックの警告文
+        self._material_path = ""     # チェック済みの素材パス
         self.rt_proc = None          # rt_engine のプロセス
         self.rt_active_model = ""    # エンジン側で実際に読み込み済みのモデル
         self.rt_pending_model = None  # 切り替えを依頼中のモデル名
@@ -707,6 +729,8 @@ class App(_Base):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
         self.after(350, self._rt_poll)
+        self.after(200, self._hotkey_poll)
+        self.after(600, self._hotkeys_register)
         # 更新チェックは裏で静かに行う (失敗しても通常起動)
         threading.Thread(target=self._update_check_worker,
                          daemon=True).start()
@@ -1530,7 +1554,10 @@ class App(_Base):
             self.fonts.append((b, 14, "bold"))
         self.train_note = self._label(
             self.train_panel, "", 11, "normal", SUB, wraplength=400)
-        self.train_note.pack(anchor="w", padx=14, pady=(6, 12))
+        self.train_note.pack(anchor="w", padx=14, pady=(6, 0))
+        self.train_check_label = self._label(
+            self.train_panel, "", 11, "normal", SUB, wraplength=400)
+        self.train_check_label.pack(anchor="w", padx=14, pady=(2, 12))
 
         # --- 右: リアルタイム変換 (v1.6.4、リアルタイム変換モード時) ---
         self.rt_panel = ctk.CTkFrame(col_c, fg_color=PANEL2,
@@ -1683,6 +1710,35 @@ class App(_Base):
             self.fonts.append((b, 14, "bold"))
         self._rt_set_device(self.process_device)
         self._rt_apply_profile()
+
+        byrow = _rt_row("声の出し方（変換中でも切替できます）", rt_right)
+        self.rt_bypass_btn = ctk.CTkButton(
+            byrow, text="素の声に切替（変換しない）", width=300,
+            height=36, corner_radius=16, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=2,
+            command=self._rt_toggle_bypass, state="disabled")
+        self.rt_bypass_btn.pack(anchor="w")
+        self.fonts.append((self.rt_bypass_btn, 12, "bold"))
+
+        prow = ctk.CTkFrame(self.rt_panel, fg_color=PANEL2)
+        prow.pack(fill="x", padx=14, pady=(6, 0))
+        self._label(prow, "ボイスプリセット", 13, "bold").pack(
+            side="left")
+        self.rt_preset_btns = ctk.CTkFrame(prow, fg_color=PANEL2)
+        self.rt_preset_btns.pack(side="left", padx=(10, 0))
+        self.rt_preset_save_btn = ctk.CTkButton(
+            prow, text="＋ 今の設定を保存", width=150, height=32,
+            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._rt_preset_save)
+        self.rt_preset_save_btn.pack(side="right")
+        self.fonts.append((self.rt_preset_save_btn, 12, "bold"))
+        self.rt_preset_manage_btn = ctk.CTkButton(
+            prow, text="管理", width=70, height=32,
+            corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=2, command=self._rt_presets_manage)
+        self.rt_preset_manage_btn.pack(side="right", padx=(0, 8))
+        self.fonts.append((self.rt_preset_manage_btn, 12, "bold"))
+        self._rt_preset_refresh_btns()
 
         self.rt_status_label = self._label(
             self.rt_panel, "待機中", 13, "bold", SUB, wraplength=880)
@@ -1978,6 +2034,498 @@ class App(_Base):
                 except Exception:
                     pass
 
+    # ---------- 素の声パススルー (v1.6.6) ----------
+    def _rt_toggle_bypass(self):
+        """変換 ⇔ 素の声 の切替。出力先は同じままなので、Discord 側の
+        マイク設定を変えずに済む。エンジンからの RT_BYPASS 応答で
+        表示を確定する。"""
+        if not self.rt_proc:
+            return
+        self._rt_send(f"bypass={0 if self.rt_bypass else 1}")
+
+    def _rt_paint_bypass_btn(self):
+        try:
+            if self.rt_bypass:
+                self.rt_bypass_btn.configure(
+                    text="変換に戻す", fg_color=ACCENT)
+            else:
+                self.rt_bypass_btn.configure(
+                    text="素の声に切替（変換しない）", fg_color=BTN_BG)
+        except Exception:
+            pass
+
+    # ---------- RT ボイスプリセット (v1.6.6) ----------
+    def _rt_presets_save_settings(self):
+        self.settings["rt_presets"] = self.rt_presets
+        save_settings(self.settings)
+
+    def _rt_preset_refresh_btns(self):
+        frame = getattr(self, "rt_preset_btns", None)
+        if frame is None:
+            return
+        for w in frame.winfo_children():
+            w.destroy()
+        if not self.rt_presets:
+            self._label(
+                frame, "（まだありません。「＋ 今の設定を保存」から作れます）",
+                11, "normal", SUB).pack(side="left")
+            return
+        for p in self.rt_presets[:8]:
+            text = p["name"]
+            if p.get("hotkey"):
+                text += f"（{p['hotkey']}）"
+            b = ctk.CTkButton(
+                frame, text=text, width=120, height=32, corner_radius=16,
+                fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+                command=lambda n=p["name"]: self._rt_apply_preset(n))
+            b.pack(side="left", padx=3)
+            self.fonts.append((b, 12, "bold"))
+
+    def _rt_preset_save(self):
+        dlg = ctk.CTkInputDialog(
+            text="プリセットの名前（例: ゲーム用、歌用）",
+            title="ボイスプリセットを保存")
+        name = (dlg.get_input() or "").strip()
+        if not name:
+            return
+        if len(name) > 16:
+            messagebox.showinfo("VOXFORGE", "名前は16文字までにしてね")
+            return
+        ent = {"name": name, "model": self.rt_model,
+               "pitch": self.rt_pitch,
+               "index_rate": self.rt_index_rate,
+               "protect": self.rt_protect, "hotkey": ""}
+        for i, p in enumerate(self.rt_presets):
+            if p["name"] == name:
+                ent["hotkey"] = p.get("hotkey", "")
+                self.rt_presets[i] = ent
+                break
+        else:
+            if len(self.rt_presets) >= 8:
+                messagebox.showinfo(
+                    "VOXFORGE", "プリセットは8個までです。"
+                    "「管理」から古いのを消してね")
+                return
+            self.rt_presets.append(ent)
+        self._rt_presets_save_settings()
+        self._rt_preset_refresh_btns()
+        self._hotkeys_register()
+
+    def _rt_apply_preset(self, name):
+        p = next((x for x in self.rt_presets if x["name"] == name), None)
+        if p is None:
+            return
+        if p["model"] != self.rt_model:
+            disp = next((m["display"] for m in self.rvc_models
+                         if m["name"] == p["model"]), None)
+            if disp:
+                try:
+                    self.rt_model_menu.set(disp)
+                except Exception:
+                    pass
+                self._rt_set_model(disp)
+        for slider, val in ((self.rt_pitch_slider, p["pitch"]),
+                            (self.rt_index_slider, p["index_rate"]),
+                            (self.rt_protect_slider, p["protect"])):
+            try:
+                slider.set(val)
+            except Exception:
+                pass
+        self._rt_set_pitch(p["pitch"])
+        self._rt_set_index_rate(p["index_rate"])
+        self._rt_set_protect(p["protect"])
+        try:
+            self.rt_status_label.configure(
+                text=f"プリセット「{name}」を適用しました")
+        except Exception:
+            pass
+
+    def _rt_presets_manage(self):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("ボイスプリセットの管理")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._label(dlg, "ボイスプリセットの管理", 15, "bold").pack(
+            anchor="w", padx=18, pady=(14, 4))
+        self._label(
+            dlg, "キー設定をすると、他のアプリの画面のままでも"
+                 "そのボイスに切り替えられます。",
+            12, "normal", SUB, wraplength=440).pack(
+            anchor="w", padx=18, pady=(0, 6))
+        body = ctk.CTkFrame(dlg, fg_color=BG)
+        body.pack(anchor="w", padx=18, pady=(0, 6), fill="x")
+
+        def _preset_key_set(name, spec):
+            for p in self.rt_presets:
+                if p["name"] == name:
+                    p["hotkey"] = spec
+            self._rt_presets_save_settings()
+            self._hotkeys_register()
+            self._rt_preset_refresh_btns()
+            rebuild()
+
+        def _preset_key(name):
+            cur = next((p.get("hotkey", "") for p in self.rt_presets
+                        if p["name"] == name), "")
+            self._hotkey_capture(
+                cur, lambda spec: _preset_key_set(name, spec))
+
+        def _preset_del(name):
+            self.rt_presets = [p for p in self.rt_presets
+                               if p["name"] != name]
+            self._rt_presets_save_settings()
+            self._hotkeys_register()
+            self._rt_preset_refresh_btns()
+            rebuild()
+
+        def rebuild():
+            for w in body.winfo_children():
+                w.destroy()
+            if not self.rt_presets:
+                self._label(body, "プリセットがまだありません。",
+                            13, "normal", SUB).pack(
+                    anchor="w", pady=(0, 6))
+                return
+            for p in list(self.rt_presets):
+                row = ctk.CTkFrame(body, fg_color=BG)
+                row.pack(anchor="w", pady=3, fill="x")
+                self._label(
+                    row, f"{p['name']}（{p['model']}）", 13,
+                    "bold").pack(side="left")
+                self._label(
+                    row, "キー: " + (p.get("hotkey") or "なし"),
+                    12, "normal", SUB).pack(side="left", padx=(10, 0))
+                kb = ctk.CTkButton(
+                    row, text="キー設定", width=84, height=32,
+                    corner_radius=16, fg_color=BTN_BG,
+                    border_color=BTN_BORDER, border_width=2,
+                    command=lambda n=p["name"]: _preset_key(n))
+                kb.pack(side="right")
+                self.fonts.append((kb, 12, "bold"))
+                xb = ctk.CTkButton(
+                    row, text="キーなし", width=84, height=32,
+                    corner_radius=16, fg_color=BTN_BG,
+                    border_color=BTN_BORDER, border_width=2,
+                    command=lambda n=p["name"]: _preset_key_set(n, ""))
+                xb.pack(side="right", padx=(0, 6))
+                self.fonts.append((xb, 12, "bold"))
+                db = ctk.CTkButton(
+                    row, text="削除", width=70, height=32,
+                    corner_radius=16, fg_color=BTN_BG,
+                    border_color=BTN_BORDER, border_width=2,
+                    command=lambda n=p["name"]: _preset_del(n))
+                db.pack(side="right", padx=(0, 6))
+                self.fonts.append((db, 12, "bold"))
+
+        rebuild()
+        cb = ctk.CTkButton(
+            dlg, text="閉じる", width=120, height=38, corner_radius=18,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+            command=dlg.destroy)
+        cb.pack(anchor="w", padx=18, pady=(8, 16))
+        self.fonts.append((cb, 14, "bold"))
+
+    # ---------- グローバルホットキー (v1.6.6) ----------
+    @staticmethod
+    def _hotkey_parse(spec):
+        """'Ctrl+Shift+F9' のような文字列を (mods, vk) にする。"""
+        if not spec:
+            return None
+        mods = 0
+        key = None
+        for part in str(spec).split("+"):
+            p = part.strip()
+            low = p.lower()
+            if low == "ctrl":
+                mods |= 0x0002
+            elif low == "alt":
+                mods |= 0x0001
+            elif low == "shift":
+                mods |= 0x0004
+            elif low == "win":
+                mods |= 0x0008
+            elif p:
+                key = p
+        if not key:
+            return None
+        if len(key) == 1 and key.isalnum():
+            return mods, ord(key.upper())
+        low = key.lower()
+        if low.startswith("f") and low[1:].isdigit():
+            n = int(low[1:])
+            if 1 <= n <= 24:
+                return mods, 0x70 + n - 1
+        if low == "space":
+            return mods, 0x20
+        return None
+
+    def _hotkeys_register(self):
+        """設定に合わせてグローバルホットキーを登録し直す (Windows)。"""
+        try:
+            import ctypes
+            old = getattr(self, "_hk_thread_obj", None)
+            if old is not None and getattr(self, "_hk_tid", None):
+                try:
+                    ctypes.windll.user32.PostThreadMessageW(
+                        self._hk_tid, 0x0012, 0, 0)  # WM_QUIT
+                except Exception:
+                    pass
+                old.join(timeout=0.6)
+                self._hk_tid = None
+                self._hk_thread_obj = None
+        except Exception:
+            pass
+        mapping = {}
+        actions = {}
+        hid = 1
+        for which, spec in (("bypass", self.hotkey_bypass),
+                            ("rt", self.hotkey_rt)):
+            parsed = self._hotkey_parse(spec)
+            if parsed:
+                mapping[hid] = parsed
+                actions[hid] = (which, "")
+                hid += 1
+        for i, p in enumerate(self.rt_presets):
+            parsed = self._hotkey_parse(p.get("hotkey", ""))
+            if parsed:
+                mapping[100 + i] = parsed
+                actions[100 + i] = ("preset", p["name"])
+        self._hk_actions = actions
+        if not mapping:
+            return
+        t = threading.Thread(target=self._hk_pump, args=(mapping,),
+                             daemon=True)
+        self._hk_thread_obj = t
+        t.start()
+
+    def _hk_pump(self, mapping):
+        import ctypes
+        from ctypes import wintypes
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            self._hk_tid = kernel32.GetCurrentThreadId()
+            for hid, (mods, vk) in mapping.items():
+                user32.RegisterHotKey(None, hid, mods | 0x4000, vk)
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    self.hotkey_queue.put(int(msg.wParam))
+            for hid in mapping:
+                try:
+                    user32.UnregisterHotKey(None, hid)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _hotkey_poll(self):
+        try:
+            while True:
+                hid = self.hotkey_queue.get_nowait()
+                which, name = self._hk_actions.get(hid, ("", ""))
+                if which == "bypass":
+                    self._rt_toggle_bypass()
+                elif which == "rt":
+                    self._hotkey_toggle_rt()
+                elif which == "preset":
+                    self._rt_apply_preset(name)
+        except queue.Empty:
+            pass
+        self.after(200, self._hotkey_poll)
+
+    def _hotkey_toggle_rt(self):
+        if self.rt_proc:
+            self._rt_stop()
+            return
+        if self.mode != "realtime":
+            self._set_mode("realtime")
+        self._rt_start()
+
+    def _set_hotkey(self, which, spec):
+        if which == "bypass":
+            self.hotkey_bypass = spec
+            self.settings["hotkey_bypass"] = spec
+        elif which == "rt":
+            self.hotkey_rt = spec
+            self.settings["hotkey_rt"] = spec
+        save_settings(self.settings)
+        self._hotkeys_register()
+        self._refresh_hotkey_labels()
+
+    def _refresh_hotkey_labels(self):
+        labels = getattr(self, "_hk_labels", {})
+        for which, spec in (("bypass", self.hotkey_bypass),
+                            ("rt", self.hotkey_rt)):
+            lab = labels.get(which)
+            if lab is not None:
+                try:
+                    lab.configure(text=spec or "（なし）")
+                except Exception:
+                    pass
+
+    def _hotkey_capture_for(self, which):
+        cur = self.hotkey_bypass if which == "bypass" else self.hotkey_rt
+        self._hotkey_capture(
+            cur, lambda spec: self._set_hotkey(which, spec))
+
+    def _hotkey_capture(self, current, on_done):
+        """キーを押してもらって割り当てを決める小さなダイアログ。"""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("ホットキー設定")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._label(dlg, "使いたいキーを押してください", 15,
+                    "bold").pack(anchor="w", padx=18, pady=(14, 2))
+        self._label(
+            dlg, "Ctrl / Alt / Shift との組み合わせもできます。"
+                 "Esc でやめます。",
+            12, "normal", SUB).pack(anchor="w", padx=18, pady=(0, 6))
+        self._label(dlg, current or "（未設定）", 17, "bold",
+                    ACCENT).pack(anchor="w", padx=18, pady=(0, 12))
+        held = set()
+
+        def on_press(e):
+            low = e.keysym.lower()
+            if low in ("control_l", "control_r"):
+                held.add("ctrl")
+                return
+            if low in ("alt_l", "alt_r"):
+                held.add("alt")
+                return
+            if low in ("shift_l", "shift_r"):
+                held.add("shift")
+                return
+            if low == "escape":
+                dlg.destroy()
+                return
+            key = None
+            if len(e.keysym) == 1 and e.keysym.isalnum():
+                key = e.keysym.upper()
+            elif low.startswith("f") and low[1:].isdigit() \
+                    and 1 <= int(low[1:]) <= 12:
+                key = "F" + low[1:]
+            elif low == "space":
+                key = "Space"
+            if key is None:
+                return
+            parts = []
+            if "ctrl" in held:
+                parts.append("Ctrl")
+            if "alt" in held:
+                parts.append("Alt")
+            if "shift" in held:
+                parts.append("Shift")
+            on_done("+".join(parts + [key]))
+            dlg.destroy()
+
+        def on_release(e):
+            low = e.keysym.lower()
+            if low in ("control_l", "control_r"):
+                held.discard("ctrl")
+            elif low in ("alt_l", "alt_r"):
+                held.discard("alt")
+            elif low in ("shift_l", "shift_r"):
+                held.discard("shift")
+
+        dlg.bind("<KeyPress>", on_press)
+        dlg.bind("<KeyRelease>", on_release)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.focus_force()
+
+    # ---------- 学習素材チェック (v1.6.6) ----------
+    def _material_check_start(self, path, token):
+        self.material_info = None
+        self.material_warnings = []
+        self._material_path = path
+        try:
+            self.train_check_label.configure(
+                text="素材チェック中…", text_color=SUB)
+        except Exception:
+            pass
+        threading.Thread(target=self._material_thread,
+                         args=(path, token), daemon=True).start()
+
+    def _material_thread(self, path, token):
+        script = (
+            "import sys, json\n"
+            "import numpy as np\n"
+            "import soundfile as sf\n"
+            "path = sys.argv[1]\n"
+            "info = sf.info(path)\n"
+            "sr = info.samplerate\n"
+            "frames = 0; peak = 0.0; sumsq = 0.0; sil = 0; clip = 0\n"
+            "for block in sf.blocks(path, blocksize=65536):\n"
+            "    a = np.abs(block)\n"
+            "    m = a.max(axis=1) if a.ndim > 1 else a\n"
+            "    frames += len(m)\n"
+            "    if len(m):\n"
+            "        peak = max(peak, float(m.max()))\n"
+            "    sumsq += float(np.sum(m.astype(np.float64) ** 2))\n"
+            "    sil += int(np.sum(m < 0.003))\n"
+            "    clip += int(np.sum(m >= 0.999))\n"
+            "dur = frames / sr if sr else 0.0\n"
+            "rms = (sumsq / frames) ** 0.5 if frames else 0.0\n"
+            "print('MATERIAL ' + json.dumps({"
+            "'duration': dur, 'peak': peak, 'rms': rms, "
+            "'silence': (sil / frames) if frames else 0.0, "
+            "'clip': (clip / frames) if frames else 0.0}))\n"
+        )
+        try:
+            if not os.path.exists(VENV_PY):
+                return
+            r = subprocess.run(
+                [VENV_PY, "-c", script, path],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=300)
+            for line in (r.stdout or "").splitlines():
+                if line.startswith("MATERIAL "):
+                    self.msg_queue.put(
+                        f"__MATERIAL__ {token}|{line[9:]}")
+                    return
+        except Exception:
+            pass
+
+    def _material_apply(self, info):
+        self.material_info = info
+        warns = []
+        dur = float(info.get("duration", 0) or 0)
+        sil = float(info.get("silence", 0) or 0)
+        clip = float(info.get("clip", 0) or 0)
+        rms = float(info.get("rms", 0) or 0)
+        if dur and dur < 180:
+            warns.append(
+                f"素材が短いです（{int(dur) // 60}分{int(dur) % 60}秒）。"
+                "5分以上あると声が安定します")
+        if sil > 0.5:
+            warns.append(
+                f"無音の部分が {int(sil * 100)}% と多めです。"
+                "声だけの素材が理想です")
+        if clip > 0.005:
+            warns.append(
+                f"音割れ（クリッピング）が {clip * 100:.1f}% あります。"
+                "録音の音量を下げると綺麗になります")
+        if rms and rms < 0.006:
+            warns.append("全体の音量がかなり小さめです")
+        self.material_warnings = warns
+        try:
+            if warns:
+                self.train_check_label.configure(
+                    text="素材チェック: ⚠ " + " / ".join(warns),
+                    text_color=STATUS_ORANGE)
+            else:
+                self.train_check_label.configure(
+                    text=f"素材チェック: 問題なし"
+                         f"（長さ {int(dur) // 60}分{int(dur) % 60}秒"
+                         f"・無音 {int(sil * 100)}%）",
+                    text_color=GREEN)
+        except Exception:
+            pass
+
     def _rt_model_files(self, name=None):
         """指定モデル (省略時は選択中) の (pth, index) を返す。
         無ければ (None, None)。"""
@@ -2049,6 +2597,7 @@ class App(_Base):
                 "VOXFORGE", _wrap_error(f"起動に失敗しました: {e}"))
             return
         self.rt_proc = proc
+        self.rt_bypass = False
         self.rt_stopping_at = None
         self.rt_active_model = self.rt_model
         self.rt_pending_model = None
@@ -2099,6 +2648,13 @@ class App(_Base):
         except Exception:
             pass
         self.rt_stopping_at = None
+        self.rt_bypass = False
+        try:
+            self.rt_bypass_btn.configure(
+                text="素の声に切替（変換しない）", state="disabled",
+                fg_color=BTN_BG)
+        except Exception:
+            pass
         try:
             self.rt_status_label.configure(text="待機中")
             self.status_label.configure(text="待機中")
@@ -2132,6 +2688,16 @@ class App(_Base):
                             text="変換中（マイクの声が変換されています）")
                         self.status_label.configure(
                             text="リアルタイム変換中")
+                        try:
+                            self.rt_bypass_btn.configure(state="normal")
+                        except Exception:
+                            pass
+                    elif line.startswith("RT_BYPASS"):
+                        self.rt_bypass = line.strip().endswith("1")
+                        self._rt_paint_bypass_btn()
+                        self.rt_status_label.configure(
+                            text="素の声を出力中（変換していません）"
+                            if self.rt_bypass else "変換中")
                     elif line.startswith("RT_MONITOR_ERROR"):
                         self.rt_pending_mon = None
                         self._rt_revert_mon_menu()
@@ -2179,11 +2745,17 @@ class App(_Base):
                             except Exception:
                                 pass
                         if ms:
-                            dev = f"・{self.rt_device_actual}" \
-                                if self.rt_device_actual else ""
-                            self.rt_status_label.configure(
-                                text=f"変換中（推論 {ms} ms / "
-                                     f"{int(self.rt_block * 1000)} ms{dev}）")
+                            if self.rt_bypass:
+                                self.rt_status_label.configure(
+                                    text="素の声を出力中"
+                                         "（変換していません）")
+                            else:
+                                dev = f"・{self.rt_device_actual}" \
+                                    if self.rt_device_actual else ""
+                                self.rt_status_label.configure(
+                                    text=f"変換中（推論 {ms} ms / "
+                                         f"{int(self.rt_block * 1000)}"
+                                         f" ms{dev}）")
                     elif line.startswith("RT_ERROR"):
                         if self.rt_proc:
                             messagebox.showerror(
@@ -2262,6 +2834,39 @@ class App(_Base):
             self.device_buttons[dv] = b
             self.fonts.append((b, 14, "bold"))
         self._paint_device_chips()
+        self._label(dlg, "ホットキー", 15, "bold").pack(
+            anchor="w", padx=18, pady=(12, 2))
+        self._label(
+            dlg,
+            "他のアプリ（Discordやゲーム）の画面のままでも効くキーです。"
+            "「変更」を押して、使いたいキーを押してください。"
+            "ボイスプリセットのキーは、リアルタイム変換の"
+            "「管理」から設定できます。",
+            13, "normal", SUB, wraplength=440).pack(
+            anchor="w", padx=18, pady=(0, 4))
+        self._hk_labels = {}
+        for hk_key, hk_title in (
+                ("bypass", "変換 ⇔ 素の声 の切替"),
+                ("rt", "リアルタイム変換の開始 / 停止")):
+            hrow = ctk.CTkFrame(dlg, fg_color=BG)
+            hrow.pack(anchor="w", padx=18, pady=(0, 4), fill="x")
+            self._label(hrow, hk_title, 13, "normal").pack(side="left")
+            hlab = self._label(hrow, "", 13, "bold", ACCENT)
+            hlab.pack(side="left", padx=(10, 0))
+            self._hk_labels[hk_key] = hlab
+            hcb = ctk.CTkButton(
+                hrow, text="変更", width=70, height=32, corner_radius=16,
+                fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+                command=lambda k=hk_key: self._hotkey_capture_for(k))
+            hcb.pack(side="right")
+            self.fonts.append((hcb, 12, "bold"))
+            hxb = ctk.CTkButton(
+                hrow, text="なし", width=70, height=32, corner_radius=16,
+                fg_color=BTN_BG, border_color=BTN_BORDER, border_width=2,
+                command=lambda k=hk_key: self._set_hotkey(k, ""))
+            hxb.pack(side="right", padx=(0, 6))
+            self.fonts.append((hxb, 12, "bold"))
+        self._refresh_hotkey_labels()
         self._label(dlg, "追加セットアップ", 15, "bold").pack(
             anchor="w", padx=18, pady=(12, 2))
         self._label(
@@ -2762,6 +3367,12 @@ class App(_Base):
                     text="学習の実行環境が見つかりません（この PC では学習できません）")
         except Exception:
             pass
+        # 学習モードで素材が既に選ばれていたらチェックも回す (v1.6.6)
+        if getattr(self, "mode", "") == "train" \
+                and getattr(self, "input_path", None) \
+                and getattr(self, "_material_path", "") != self.input_path:
+            self._material_check_start(self.input_path,
+                                       self._probe_token)
 
     # ---------- 設定プリセット ----------
     def _preset_snapshot(self):
@@ -3057,6 +3668,8 @@ class App(_Base):
         threading.Thread(target=self._probe_thread,
                          args=(path, self._probe_token),
                          daemon=True).start()
+        if self.mode == "train":
+            self._material_check_start(path, self._probe_token)
 
     def _probe_thread(self, path, token):
         """engine の probe モードで長さとコーデックを調べる。"""
@@ -3706,6 +4319,14 @@ class App(_Base):
                 "モデルの名前は英数字と _ - だけで、40文字までにしてね")
             return
         self.train_name = name
+        if self.material_warnings \
+                and self._material_path == self.input_path:
+            if not messagebox.askokcancel(
+                    "VOXFORGE",
+                    "素材チェックで気になる点があります。\n・"
+                    + "\n・".join(self.material_warnings)
+                    + "\n\nこのまま学習しますか？"):
+                return
         overwrite = 0
         applio_logs = os.path.join(os.path.dirname(BASE), "rvc",
                                    "Applio", "logs", name)
@@ -4417,6 +5038,14 @@ class App(_Base):
                     try:
                         pth, lp = line[len("__PLAYWAV__ "):].rsplit("|", 1)
                         self._play_wav(pth, loop=(lp == "1"))
+                    except Exception:
+                        pass
+                elif line.startswith("__MATERIAL__ "):
+                    try:
+                        tok, js = \
+                            line[len("__MATERIAL__ "):].split("|", 1)
+                        if int(tok) == self._probe_token:
+                            self._material_apply(json.loads(js))
                     except Exception:
                         pass
                 elif line.startswith("__INFO__ "):

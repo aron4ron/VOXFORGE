@@ -192,6 +192,7 @@ class Streamer:
         self.pitch = int(args.pitch)
         self.index_rate = float(args.index_rate)
         self.protect = float(args.protect)
+        self.bypass = False  # True の間は変換せず素の声をそのまま出す
         self._out_cur = None
         self._out_off = 0
         self._mon_cur = None
@@ -332,15 +333,26 @@ class Streamer:
             except Exception:
                 continue
             t0 = time.perf_counter()
-            try:
-                out, vol = self.changer.process_audio(
-                    block, f0_up_key=self.pitch,
-                    index_rate=self.index_rate, protect=self.protect)
-            except Exception as e:
-                print(f"RT_ERROR 変換に失敗しました: {e}", flush=True)
-                self.stop_event.set()
-                return
-            ms = (time.perf_counter() - t0) * 1000
+            if self.bypass:
+                # 素の声パススルー: 変換せず入力をそのまま出力する。
+                # 出力先は変換時と同じなので、Discord 側の設定は
+                # 変えなくていい (v1.6.6、Suzu の要望)。
+                import numpy as np
+                out = block.astype("float32", copy=False)
+                vol = float(np.sqrt(np.mean(block ** 2))) \
+                    if len(block) else 0.0
+                ms = 0.0
+            else:
+                try:
+                    out, vol = self.changer.process_audio(
+                        block, f0_up_key=self.pitch,
+                        index_rate=self.index_rate, protect=self.protect)
+                except Exception as e:
+                    print(f"RT_ERROR 変換に失敗しました: {e}",
+                          flush=True)
+                    self.stop_event.set()
+                    return
+                ms = (time.perf_counter() - t0) * 1000
             self.times.append(ms)
             out = out.astype("float32", copy=False)
             for q in (self.out_q, self.mon_q):
@@ -386,6 +398,11 @@ class Streamer:
                         elif key == "gate":
                             self.changer.vc_model.input_sensitivity = \
                                 10 ** (float(val) / 20)
+                        elif key == "bypass":
+                            self.bypass = val.strip() not in ("0", "")
+                            print(f"RT_BYPASS "
+                                  f"{1 if self.bypass else 0}",
+                                  flush=True)
                     except Exception:
                         pass
         except Exception:
