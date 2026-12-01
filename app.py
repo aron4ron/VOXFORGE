@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -342,6 +342,33 @@ SETUP_GROUPS = [
      "desc": "変換した声を Discord などの通話アプリに送れるようになります"
              "（リアルタイム変換をボイスチェンジャーとして使う場合に必要です）",
      "steps": ["vbcable"]},
+]
+
+
+# --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
+CHANGELOG = [
+    ("2.3.0", [
+        "エラーが出たときに、その場でレポートを送るボタンを表示するようにしました",
+        "更新したあと、更新内容を別ウィンドウで表示するようにしました",
+        "設定でも更新内容を見られるようにしました",
+    ]),
+    ("2.2.0", [
+        "エラーレポート・改善要望の送信機能を追加（設定から手動送信、またはエラー時の自動送信を選べます）",
+        "リアルタイム変換・録音・分離などのエラーがレポート対象になりました",
+    ]),
+    ("2.1.1", [
+        "インストーラーに「仮想オーディオケーブル（VB-CABLE）」の追加オプションを用意（変換した声を Discord などに送れるようになります）",
+        "リアルタイム変換の画面に、VB-CABLE が入っていない場合の案内を表示するようにしました",
+    ]),
+    ("2.1.0", [
+        "「録音」モードを追加（入力元はマイク／アプリ、形式は WAV・MP3・FLAC）",
+        "リアルタイム変換内の入力録音は録音モードへ移行",
+    ]),
+    ("2.0.0", [
+        "UIをMODメニュー風に全面刷新、アイコンを白いVFモノグラムに変更",
+        "リアルタイム変換にアプリ音声キャプチャ・変換中の入出力切替・入力音量を追加",
+        "Seed-VC、テキスト読み上げ、冒頭30秒変換を廃止",
+    ]),
 ]
 
 
@@ -923,6 +950,7 @@ class App(_Base):
         threading.Thread(target=self._update_check_worker,
                          daemon=True).start()
         self._show_splash()
+        self.after(2600, self._maybe_show_changelog)
         # 外枠の角丸を DWM に明示指定 (ウィンドウ表示後に hwnd が確定する)
         if THEME != "mod":
             self.after(150, lambda: _apply_dwm_round(self))
@@ -2258,6 +2286,14 @@ class App(_Base):
         self.retry_btn.pack(side="right", padx=(6, 0))
         self.retry_btn.pack_forget()
         self.fonts.append((self.retry_btn, 11, "bold"))
+        self.job_report_btn = ctk.CTkButton(
+            lrow, text="レポートを送る", width=104, height=24,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._send_last_error_report)
+        self.job_report_btn.pack(side="right", padx=(6, 0))
+        self.job_report_btn.pack_forget()
+        self.fonts.append((self.job_report_btn, 11, "bold"))
         self.time_label = self._label(lrow, "", 11, "normal", SUB)
         self.time_label.pack(side="right")
         self.progress_pct = self._label(lrow, "0%", 11, "bold",
@@ -2442,6 +2478,14 @@ class App(_Base):
         """エンジンのエラーを記録し、自動送信が ON なら送る。"""
         try:
             self._last_error = (mode, str(text))
+            for _b in (getattr(self, "job_report_btn", None),
+                       getattr(self, "rec_report_btn", None)):
+                if _b is not None:
+                    try:
+                        _b.configure(text="レポートを送る",
+                                     state="normal")
+                    except Exception:
+                        pass
             if getattr(self, "report_auto", False):
                 payload = build_report(mode, text)
                 threading.Thread(target=send_report,
@@ -2503,6 +2547,143 @@ class App(_Base):
             except Exception:
                 pass
         threading.Thread(target=work, daemon=True).start()
+
+    def _send_last_error_report(self):
+        """エラー表示中の「レポートを送る」ボタン (ジョブ/録音)。"""
+        mode, err = self._last_error or \
+            (getattr(self, "mode", ""), "")
+        payload = build_report(mode, err)
+
+        def work():
+            ok = send_report(payload)
+
+            def done():
+                for b in (getattr(self, "job_report_btn", None),
+                          getattr(self, "rec_report_btn", None)):
+                    if b is not None:
+                        try:
+                            b.configure(
+                                text=("送信しました" if ok
+                                      else "送信できませんでした"),
+                                state="disabled")
+                        except Exception:
+                            pass
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_error_dialog(self, text):
+        """RT 用エラーダイアログ。「レポートを送る」付き。"""
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("VOXFORGE")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._label(dlg, "エラー", 17, "bold").pack(
+            anchor="w", padx=18, pady=(14, 2))
+        self._label(dlg, text, 12, "normal", TEXT,
+                    wraplength=440).pack(
+            anchor="w", padx=18, pady=(2, 6))
+        status = self._label(dlg, "", 12, "normal", SUB,
+                             wraplength=440)
+        status.pack(anchor="w", padx=18, pady=(0, 4))
+        brow = ctk.CTkFrame(dlg, fg_color=BG)
+        brow.pack(fill="x", padx=18, pady=(2, 14))
+        mode, err = self._last_error or ("realtime", text)
+
+        def _send():
+            payload = build_report(mode, err)
+
+            def work():
+                ok = send_report(payload)
+
+                def done():
+                    try:
+                        status.configure(
+                            text=("レポートを送りました。ありがとう！"
+                                  if ok else
+                                  "レポートを送れませんでした。"
+                                  "ネット接続を確認してください。"))
+                        rep_btn.configure(state="disabled")
+                    except Exception:
+                        pass
+                try:
+                    self.after(0, done)
+                except Exception:
+                    pass
+            threading.Thread(target=work, daemon=True).start()
+
+        rep_btn = ctk.CTkButton(brow, text="レポートを送る",
+                                fg_color=ACCENT, width=130,
+                                command=_send)
+        rep_btn.pack(side="left")
+        ctk.CTkButton(brow, text="閉じる", fg_color=PANEL,
+                      width=90, command=dlg.destroy).pack(
+            side="left", padx=(10, 0))
+        dlg.geometry("490x250")
+        dlg.lift()
+        dlg.focus_force()
+
+    def _changelog_entries(self, since=None):
+        out = []
+        for ver, lines in CHANGELOG:
+            if since is None or \
+                    _version_tuple(ver) > _version_tuple(since):
+                out.append((ver, lines))
+        return out
+
+    def _maybe_show_changelog(self):
+        """更新後の初回起動で、更新内容を別ウィンドウ表示する。"""
+        try:
+            seen = self.settings.get("last_seen_version", "")
+            if seen == APP_VERSION:
+                return
+            entries = self._changelog_entries(seen or None)
+            if not seen:
+                entries = entries[:1]
+            self.settings["last_seen_version"] = APP_VERSION
+            try:
+                save_settings(self.settings)
+            except Exception:
+                pass
+            if entries:
+                self._show_changelog_dialog(entries,
+                                            updated=bool(seen))
+        except Exception:
+            pass
+
+    def _show_changelog_dialog(self, entries, updated=False):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("VOXFORGE")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        title = (f"v{APP_VERSION} に更新されました"
+                 if updated else "更新内容")
+        self._label(dlg, title, 17, "bold").pack(
+            anchor="w", padx=18, pady=(14, 6))
+        box = ctk.CTkTextbox(dlg, height=300, corner_radius=0,
+                             fg_color=PANEL2, border_color=BORDER,
+                             border_width=1, wrap="word")
+        box.pack(fill="both", expand=True, padx=18, pady=(0, 6))
+        self.fonts.append((box, 12, "normal"))
+        parts = []
+        for ver, lines in entries:
+            parts.append(f"v{ver}")
+            for ln in lines:
+                parts.append("・" + ln)
+            parts.append("")
+        box.insert("1.0", "\n".join(parts).strip())
+        box.configure(state="disabled")
+        brow = ctk.CTkFrame(dlg, fg_color=BG)
+        brow.pack(fill="x", padx=18, pady=(2, 14))
+        cb = ctk.CTkButton(brow, text="閉じる", fg_color=ACCENT,
+                           width=110, command=dlg.destroy)
+        cb.pack(side="left")
+        self.fonts.append((cb, 12, "bold"))
+        dlg.geometry("490x430")
+        dlg.lift()
+        dlg.focus_force()
 
     def _build_settings_panel(self, parent):
         """MOD: 設定ビュー (別ウィンドウではなくメニュー内に出す)。"""
@@ -2615,6 +2796,26 @@ class App(_Base):
             command=self._send_request_manual)
         rb.pack(side="left", padx=(6, 0))
         self.fonts.append((rb, 11, "bold"))
+        hair()
+        head("更新内容")
+        self._label(
+            P, f"今のバージョンは v{APP_VERSION} です。",
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(0, 3))
+        for _ln in (CHANGELOG[0][1] if CHANGELOG else []):
+            self._label(P, "・" + _ln, 11, "normal",
+                        wraplength=430).pack(
+                anchor="w", padx=14, pady=(0, 1))
+        urow = ctk.CTkFrame(P, fg_color=PANEL2)
+        urow.pack(anchor="w", padx=10, pady=(2, 2))
+        ub = ctk.CTkButton(
+            urow, text="すべての更新内容を見る", width=200,
+            height=26, corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=lambda: self._show_changelog_dialog(
+                self._changelog_entries()))
+        ub.pack(side="left")
+        self.fonts.append((ub, 11, "bold"))
         hair()
         head("ホットキー")
         self._label(
@@ -4215,6 +4416,14 @@ class App(_Base):
         self.rec_status_label = self._label(
             hdr, "待機中", 11, "bold", ACCENT)
         self.rec_status_label.pack(side="right")
+        self.rec_report_btn = ctk.CTkButton(
+            hdr, text="レポートを送る", width=104, height=24,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._send_last_error_report)
+        self.rec_report_btn.pack(side="right", padx=(0, 6))
+        self.rec_report_btn.pack_forget()
+        self.fonts.append((self.rec_report_btn, 11, "bold"))
 
         def hair():
             ctk.CTkFrame(P, fg_color=BORDER, height=1).pack(
@@ -4383,6 +4592,11 @@ class App(_Base):
         return os.path.join(OUTDIR, name)
 
     def _rec_set_controls(self, enabled):
+        if not enabled:
+            try:
+                self.rec_report_btn.pack_forget()
+            except Exception:
+                pass
         st = "normal" if enabled else "disabled"
         for w in (getattr(self, "rec_in_menu", None),
                   getattr(self, "rec_app_menu", None),
@@ -4508,6 +4722,10 @@ class App(_Base):
             pass
         if err:
             self.rec_status_label.configure(text="エラー: " + err)
+            try:
+                self.rec_report_btn.pack(side="right", padx=(0, 6))
+            except Exception:
+                pass
         if done_path is not None or self.rec_proc.poll() is not None:
             self.rec_proc = None
             self._rec_set_controls(True)
@@ -4824,8 +5042,7 @@ class App(_Base):
                         self._note_error(
                             "realtime", line[len("RT_ERROR"):].strip())
                         if self.rt_proc:
-                            messagebox.showerror(
-                                "VOXFORGE",
+                            self._show_error_dialog(
                                 _wrap_error(line[len("RT_ERROR "):]))
                 elif kind == "exit":
                     if self.rt_proc is not None:
@@ -6480,6 +6697,10 @@ class App(_Base):
                                  "変換エンジンが見つかりません（venv）")
             return False
         self.job_kind = kind
+        try:
+            self.job_report_btn.pack_forget()
+        except Exception:
+            pass
         self.job_done_paths = []
         self.job_error = False
         self.job_started = time.time()
@@ -7414,6 +7635,11 @@ class App(_Base):
                     self._note_error(
                         getattr(self, "job_kind", "") or "job",
                         line[len("ERROR "):])
+                    try:
+                        self.job_report_btn.pack(side="right",
+                                                 padx=(6, 0))
+                    except Exception:
+                        pass
                     self.status_label.configure(text="エラー")
                     if self.job_kind in ("main", "vcprev", "tts") \
                             and not self.batch_total:
