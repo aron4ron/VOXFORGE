@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -343,6 +343,84 @@ SETUP_GROUPS = [
              "（リアルタイム変換をボイスチェンジャーとして使う場合に必要です）",
      "steps": ["vbcable"]},
 ]
+
+
+# --- エラーレポート (配布先からの自動/手動レポート送信) ---
+# 受付は作者の Google Apps Script (Web アプリ)。送るのは版数・
+# Windows・GPU・エラーの文面・セットアップログの末尾だけで、
+# 音声ファイルや設定ファイルは送らない。ユーザー名とホーム
+# フォルダのパスは伏せ字にする。
+REPORT_URL = "https://script.google.com/macros/s/AKfycbyrW5l-XS_IwRoZx2VPQl4QO3kQh9qb7uivfHQk5vTWlEFA9Jmr2pe7QDewNPWP8_qktA/exec"
+REPORT_KEY = "vf-ba4090be41b50c4b73a6"
+
+
+def _mask_personal(text):
+    try:
+        home = os.path.expanduser("~")
+        if home and home != "~":
+            text = text.replace(home, "<home>")
+        user = os.environ.get("USERNAME", "")
+        if user:
+            text = text.replace(user, "<user>")
+    except Exception:
+        pass
+    return text
+
+
+def _report_gpu():
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=6)
+        lines = (out.stdout or "").strip().splitlines()
+        if lines:
+            return lines[0].strip()
+    except Exception:
+        pass
+    return ""
+
+
+def build_report(mode, error, note="", rtype="error"):
+    log_tail = ""
+    try:
+        if os.path.isfile(SETUP_LOG_PATH):
+            with open(SETUP_LOG_PATH, encoding="utf-8",
+                      errors="replace") as f:
+                log_tail = "".join(f.readlines()[-40:])
+    except Exception:
+        pass
+    try:
+        wv = sys.getwindowsversion()
+        os_str = f"Windows build {wv.build}"
+    except Exception:
+        os_str = ""
+    return {
+        "key": REPORT_KEY,
+        "type": rtype,
+        "version": APP_VERSION,
+        "os": os_str,
+        "gpu": _report_gpu(),
+        "mode": mode or "",
+        "error": _mask_personal(str(error or ""))[:2000],
+        "log": _mask_personal(log_tail)[-6000:],
+        "note": _mask_personal(str(note or ""))[:1000],
+    }
+
+
+def send_report(payload):
+    if not REPORT_URL:
+        return False
+    try:
+        req = urllib.request.Request(
+            REPORT_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status == 200
+    except Exception:
+        return False
 
 
 def setup_available():
@@ -695,6 +773,9 @@ class App(_Base):
         self.rt_pending_out = None
         self.always_on_top = bool(
             self.settings.get("always_on_top", False))
+        self.report_auto = bool(
+            self.settings.get("report_auto", False))
+        self._last_error = None
         self.rt_presets = []
         for _ent in self.settings.get("rt_presets", []) or []:
             if isinstance(_ent, dict) and _ent.get("name") \
@@ -2337,6 +2418,92 @@ class App(_Base):
             except Exception:
                 pass
 
+    def _set_report_auto(self, on):
+        """エラーレポート自動送信の切替 (設定ビュー)。"""
+        self.report_auto = bool(on)
+        self.settings["report_auto"] = self.report_auto
+        self._paint_report_auto_chips()
+        try:
+            save_settings(self.settings)
+        except Exception:
+            pass
+
+    def _paint_report_auto_chips(self):
+        for v, b in getattr(self, "report_auto_buttons", {}).items():
+            on = (v == getattr(self, "report_auto", False))
+            try:
+                b.configure(
+                    fg_color=(ACCENT if on else BTN_BG),
+                    text_color=("#04222B" if on else TEXT))
+            except Exception:
+                pass
+
+    def _note_error(self, mode, text):
+        """エンジンのエラーを記録し、自動送信が ON なら送る。"""
+        try:
+            self._last_error = (mode, str(text))
+            if getattr(self, "report_auto", False):
+                payload = build_report(mode, text)
+                threading.Thread(target=send_report,
+                                 args=(payload,),
+                                 daemon=True).start()
+        except Exception:
+            pass
+
+    def _send_report_manual(self):
+        """設定ビューの「今すぐレポートを送る」。"""
+        mode, err = self._last_error or (getattr(self, "mode", ""), "")
+        note = self._mod_input_dialog(
+            "困っていることを書いてください（空でも送れます）",
+            "レポート送信")
+        if note is None:
+            return
+        payload = build_report(mode, err, note)
+
+        def work():
+            ok = send_report(payload)
+            def done():
+                if ok:
+                    messagebox.showinfo(
+                        "VOXFORGE", "レポートを送りました。ありがとう！")
+                else:
+                    messagebox.showerror(
+                        "VOXFORGE",
+                        "レポートを送れませんでした。"
+                        "ネット接続を確認してください。")
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _send_request_manual(self):
+        """設定ビューの「改善要望を送る」。"""
+        text = self._mod_input_dialog(
+            "欲しい機能や改善してほしいことを書いてください",
+            "改善要望")
+        if text is None or not text.strip():
+            return
+        payload = build_report(getattr(self, "mode", ""), "",
+                               text.strip(), rtype="request")
+
+        def work():
+            ok = send_report(payload)
+            def done():
+                if ok:
+                    messagebox.showinfo(
+                        "VOXFORGE", "要望を送りました。ありがとう！")
+                else:
+                    messagebox.showerror(
+                        "VOXFORGE",
+                        "要望を送れませんでした。"
+                        "ネット接続を確認してください。")
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
     def _build_settings_panel(self, parent):
         """MOD: 設定ビュー (別ウィンドウではなくメニュー内に出す)。"""
         P = ctk.CTkFrame(parent, fg_color=PANEL2,
@@ -2410,6 +2577,44 @@ class App(_Base):
             self.attributes("-topmost", self.always_on_top)
         except Exception:
             pass
+        hair()
+        head("エラーレポート・改善要望")
+        self._label(
+            P, "エラーが起きたとき、作者へレポートを送れます。"
+               "改善要望も送れます。"
+               "送るのは版数・Windows・GPU・エラーの文面・"
+               "ログの一部だけで、音声ファイルや設定は送りません。",
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(0, 3))
+        rrow = ctk.CTkFrame(P, fg_color=PANEL2)
+        rrow.pack(anchor="w", padx=10, pady=(0, 2))
+        self.report_auto_buttons = {}
+        for rv, rl in ((True, "自動で送る"), (False, "送らない")):
+            b = ctk.CTkButton(
+                rrow, text=rl, width=96, height=26,
+                corner_radius=0, fg_color=BTN_BG,
+                border_color=BTN_BORDER, border_width=1,
+                command=lambda v=rv: self._set_report_auto(v))
+            b.pack(side="left", padx=(0, 4))
+            self.report_auto_buttons[rv] = b
+            self.fonts.append((b, 11, "bold"))
+        self._paint_report_auto_chips()
+        brow = ctk.CTkFrame(P, fg_color=PANEL2)
+        brow.pack(anchor="w", padx=10, pady=(0, 2))
+        sb = ctk.CTkButton(
+            brow, text="今すぐレポートを送る", width=180, height=26,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._send_report_manual)
+        sb.pack(side="left")
+        self.fonts.append((sb, 11, "bold"))
+        rb = ctk.CTkButton(
+            brow, text="改善要望を送る", width=150, height=26,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._send_request_manual)
+        rb.pack(side="left", padx=(6, 0))
+        self.fonts.append((rb, 11, "bold"))
         hair()
         head("ホットキー")
         self._label(
@@ -4296,6 +4501,7 @@ class App(_Base):
                         text=line[len("REC_WARN "):].strip())
                 elif line.startswith("REC_ERROR"):
                     err = line[len("REC_ERROR "):].strip()
+                    self._note_error("record", err)
                 elif line.startswith("REC_DONE"):
                     done_path = line[len("REC_DONE "):].strip()
         except queue.Empty:
@@ -4615,6 +4821,8 @@ class App(_Base):
                         except Exception:
                             pass
                     elif line.startswith("RT_ERROR"):
+                        self._note_error(
+                            "realtime", line[len("RT_ERROR"):].strip())
                         if self.rt_proc:
                             messagebox.showerror(
                                 "VOXFORGE",
@@ -7203,6 +7411,9 @@ class App(_Base):
                             _rr.pack(fill="x", padx=10, pady=(1, 3))
                 elif line.startswith("ERROR "):
                     self.job_error = True
+                    self._note_error(
+                        getattr(self, "job_kind", "") or "job",
+                        line[len("ERROR "):])
                     self.status_label.configure(text="エラー")
                     if self.job_kind in ("main", "vcprev", "tts") \
                             and not self.batch_total:
