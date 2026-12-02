@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.6.5"
+APP_VERSION = "2.6.6"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -395,6 +395,11 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.6.6", [
+        "更新内容ウィンドウのスクロールバーが動かなかった問題を直しました",
+        "別ウィンドウの色と透明度が、メインメニューと同期するようにしました",
+        "歌わせるとリアルタイム変換の「参照」ボタンで、モデルファイルを選んで開けるようにしました",
+    ]),
     ("2.6.5", [
         "スクロールバーやボタンが操作しにくかった問題と、画面を切り替えるとウィンドウの位置が戻ってしまう問題を直しました",
     ]),
@@ -1652,7 +1657,7 @@ class App(_Base):
             corner_radius=19, fg_color=BTN_BG, hover_color=BORDER,
             border_color=BTN_BORDER, border_width=2,
             font=ctk.CTkFont(size=12, weight="bold"),
-            command=self._open_rvc_model_folder)
+            command=lambda: self._pick_rvc_model("sing"))
         self.rvc_open_btn.pack(side="left", padx=(8, 0))
         self.fonts.append((self.rvc_open_btn, 12, "bold"))
         self.rvc_note = self._label(
@@ -2043,9 +2048,10 @@ class App(_Base):
                 self.rt_model_menu.set(_cur)
             self.fonts.append((self.rt_model_menu, 13, "normal"))
             self.rt_folder_btn = ctk.CTkButton(
-                mline, text="フォルダを開く", width=110, height=36,
+                mline, text="参照", width=110, height=36,
                 corner_radius=16, fg_color=BTN_BG, border_color=BTN_BORDER,
-                border_width=2, command=self._rt_open_model_folder)
+                border_width=2,
+                command=lambda: self._pick_rvc_model("rt"))
             self.rt_folder_btn.pack(side="left", padx=(8, 0))
             self.fonts.append((self.rt_folder_btn, 12, "bold"))
 
@@ -2868,6 +2874,11 @@ class App(_Base):
             self.attributes("-alpha", self.ui_alpha)
         except Exception:
             pass
+        for _d in list(getattr(self, "_dialogs", []) or []):
+            try:
+                _d.attributes("-alpha", self.ui_alpha)
+            except Exception:
+                pass
         try:
             self.ui_alpha_label.configure(
                 text=f"{int(round(self.ui_alpha * 100))}%")
@@ -2944,6 +2955,11 @@ class App(_Base):
                 walk(k)
 
         walk(self)
+        for _d in list(getattr(self, "_dialogs", []) or []):
+            try:
+                walk(_d)
+            except Exception:
+                pass
         self._paint_ui_chips()
 
     def _paint_ui_chips(self):
@@ -3211,18 +3227,42 @@ class App(_Base):
             dlg.unbind("<B1-Motion>")
         except Exception:
             pass
-        _drag2 = {"x": 0, "y": 0}
+        _drag2 = {"x": 0, "y": 0, "on": False}
 
         def _ds2(e):
+            try:
+                import customtkinter as _ctk
+                _blocked = (
+                    _ctk.CTkButton, _ctk.CTkSlider,
+                    _ctk.CTkEntry, _ctk.CTkOptionMenu,
+                    _ctk.CTkCheckBox, _ctk.CTkRadioButton,
+                    _ctk.CTkSwitch, _ctk.CTkSegmentedButton,
+                    _ctk.CTkScrollbar)
+                _w = e.widget
+                _d = 0
+                while _w is not None and _d < 8:
+                    if getattr(_w, "_no_drag", False):
+                        return
+                    if isinstance(_w, _blocked):
+                        return
+                    _w = getattr(_w, "master", None)
+                    _d += 1
+            except Exception:
+                return
             _drag2["x"] = e.x_root - dlg.winfo_x()
             _drag2["y"] = e.y_root - dlg.winfo_y()
+            _drag2["on"] = True
 
         def _dm2(e):
+            if not _drag2.get("on"):
+                return
             dlg.geometry(
                 f"+{e.x_root - _drag2['x']}"
                 f"+{e.y_root - _drag2['y']}")
         dlg.bind("<ButtonPress-1>", _ds2)
         dlg.bind("<B1-Motion>", _dm2)
+        dlg.bind("<ButtonRelease-1>",
+                 lambda e: _drag2.update(on=False), add="+")
 
         def _bind_drag(w):
             for _ch in w.winfo_children():
@@ -3485,10 +3525,11 @@ class App(_Base):
             self.rt_model_menu.set(_cur)
         self.fonts.append((self.rt_model_menu, 12, "normal"))
         self.rt_folder_btn = ctk.CTkButton(
-            f, text="フォルダを開く", width=96, height=24,
+            f, text="参照", width=96, height=24,
             corner_radius=0, fg_color=BTN_BG,
+            hover_color="#2A3644",
             border_color=BTN_BORDER, border_width=1,
-            command=self._rt_open_model_folder)
+            command=lambda: self._pick_rvc_model("rt"))
         self.rt_folder_btn.pack(side="left", padx=(6, 0))
         self.fonts.append((self.rt_folder_btn, 11, "bold"))
 
@@ -6407,6 +6448,51 @@ class App(_Base):
         except Exception:
             pass
 
+    def _pick_rvc_model(self, target):
+        """「参照」: モデルの .pth ファイルを選んで、そのモデルに
+        切り替える (歌わせる / リアルタイム変換 共通)。"""
+        try:
+            from tkinter import filedialog
+            path = filedialog.askopenfilename(
+                parent=self, title="モデルファイルを選ぶ",
+                initialdir=RVC_MODELS_DIR,
+                filetypes=[("RVCモデル (*.pth)", "*.pth"),
+                           ("すべてのファイル", "*.*")])
+        except Exception:
+            return
+        if not path:
+            return
+        name = ""
+        try:
+            rel = os.path.relpath(path, RVC_MODELS_DIR)
+            parts = rel.split(os.sep)
+            if len(parts) > 1:
+                name = parts[0]
+        except Exception:
+            name = ""
+        self.rvc_models = scan_rvc_models()
+        if name not in [m["name"] for m in self.rvc_models]:
+            self._mod_msg_dialog(
+                "モデルを選べませんでした",
+                "選んだファイルはモデルとして認識できませんでした。\n"
+                "rvc_models の中の、モデル名のフォルダにある "
+                ".pth を選んでください。")
+            return
+        disp = next(m["display"] for m in self.rvc_models
+                    if m["name"] == name)
+        try:
+            self._refresh_model_menus()
+        except Exception:
+            pass
+        if target == "rt":
+            try:
+                self.rt_model_menu.set(disp)
+            except Exception:
+                pass
+            self._rt_set_model(disp)
+        else:
+            self._set_rvc_model(name)
+
     def _set_rvc_model(self, name):
         if name not in [m["name"] for m in self.rvc_models]:
             return
@@ -8211,13 +8297,16 @@ class App(_Base):
         strip.pack_propagate(False)
         tlab = self._label(strip, title, 12, "bold")
         tlab.pack(side="left", padx=(10, 0), pady=4)
-        _drag = {"x": 0, "y": 0}
+        _drag = {"x": 0, "y": 0, "on": False}
 
         def _ds(e):
             _drag["x"] = e.x_root - dlg.winfo_x()
             _drag["y"] = e.y_root - dlg.winfo_y()
+            _drag["on"] = True
 
         def _dm(e):
+            if not _drag.get("on"):
+                return
             dlg.geometry(
                 f"+{e.x_root - _drag['x']}"
                 f"+{e.y_root - _drag['y']}")
@@ -8233,10 +8322,12 @@ class App(_Base):
                     _ctk.CTkEntry, _ctk.CTkOptionMenu,
                     _ctk.CTkCheckBox, _ctk.CTkRadioButton,
                     _ctk.CTkSwitch, _ctk.CTkTextbox,
-                    _ctk.CTkSegmentedButton)
+                    _ctk.CTkSegmentedButton, _ctk.CTkScrollbar)
                 _w = e.widget
                 _d = 0
                 while _w is not None and _d < 8:
+                    if getattr(_w, "_no_drag", False):
+                        return
                     if isinstance(_w, _blocked):
                         return
                     _w = getattr(_w, "master", None)
@@ -8246,7 +8337,24 @@ class App(_Base):
             _ds(e)
         dlg.bind("<ButtonPress-1>", _ds_blank)
         dlg.bind("<B1-Motion>", _dm)
+        dlg.bind("<ButtonRelease-1>",
+                 lambda e: _drag.update(on=False), add="+")
         self._dlg_above_menu(dlg)
+        try:
+            if not hasattr(self, "_dialogs"):
+                self._dialogs = []
+            if dlg not in self._dialogs:
+                self._dialogs.append(dlg)
+
+            def _forget(e, d=dlg):
+                if e.widget is d:
+                    try:
+                        self._dialogs.remove(d)
+                    except Exception:
+                        pass
+            dlg.bind("<Destroy>", _forget, add="+")
+        except Exception:
+            pass
 
     def _mod_msg_dialog(self, title, text):
         """MOD 風のメッセージウィンドウ (報告の送信完了など)。"""
