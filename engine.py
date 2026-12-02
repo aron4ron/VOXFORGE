@@ -145,6 +145,50 @@ def _fingerprint(path):
         return ""
 
 
+
+SEP_ENGINE = "demucs"
+SEP_VENV_PY = os.path.join(BASE, "sep_venv", "Scripts", "python.exe")
+SEP_ROFORMER_PY = os.path.join(BASE, "sep_roformer.py")
+
+
+def separate_roformer(wav, workdir, fingerprint=""):
+    """BS-Roformer (高品質分離) で (vocals.wav, no_vocals.wav) を返す。
+    専用 venv (otohen\\sep_venv) の Python で sep_roformer.py を実行する。
+    キャッシュは workdir\\roformer に置き、Demucs とは混ざらない。"""
+    cache = os.path.join(workdir, "roformer")
+    vocals = os.path.join(cache, "vocals.wav")
+    accomp = os.path.join(cache, "no_vocals.wav")
+    marker = os.path.join(cache, "source.txt")
+    if fingerprint and os.path.exists(vocals) and os.path.exists(accomp) \
+            and os.path.exists(marker):
+        try:
+            if open(marker, encoding="utf-8").read().strip() == \
+                    fingerprint + ":roformer":
+                status("分離済みの音声を使います")
+                return vocals, accomp
+        except Exception:
+            pass
+    if not os.path.exists(SEP_VENV_PY):
+        raise RuntimeError(
+            "高品質分離の部品が入っていません。設定の「追加セットアップ」で"
+            "「高品質分離（Roformer）」を入れてください")
+    status("高品質で声と音楽を分けています…（数分かかります）")
+    os.makedirs(cache, exist_ok=True)
+    r = run([SEP_VENV_PY, SEP_ROFORMER_PY,
+             "--input", wav, "--outdir", cache])
+    if r.returncode != 0 or not os.path.exists(vocals) \
+            or not os.path.exists(accomp):
+        raise RuntimeError("高品質分離に失敗しました: "
+                           + (r.stderr or r.stdout or "")[-400:])
+    if fingerprint:
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(fingerprint + ":roformer")
+        except Exception:
+            pass
+    return vocals, accomp
+
+
 def separate_stems(wav, workdir, shifts=1, fingerprint=""):
     """Demucs で分離し (vocals.wav, no_vocals.wav) のパスを返す。
     同じ入力が同等以上の精度で分離済みなら、その音声を再利用する。"""
@@ -154,17 +198,21 @@ def separate_stems(wav, workdir, shifts=1, fingerprint=""):
     accomp = os.path.join(track_dir, "no_vocals.wav")
     marker = os.path.join(demucs_out, "source.txt")
     want = max(1, int(shifts))
-    if fingerprint and os.path.exists(vocals) and os.path.exists(accomp) \
-            and os.path.exists(marker):
-        try:
-            parts = open(marker, encoding="utf-8").read().strip().split(":")
-            if len(parts) == 3 \
-                    and parts[0] + ":" + parts[1] == fingerprint \
-                    and int(parts[2]) >= want:
-                status("分離済みの音声を使います")
-                return vocals, accomp
-        except Exception:
-            pass
+    if SEP_ENGINE == "roformer":
+        return separate_roformer(wav, workdir, fingerprint)
+    if fingerprint and os.path.exists(vocals) and os.path.exists(accomp):
+        for _mk in (marker, os.path.join(demucs_out, "source4.txt")):
+            if not os.path.exists(_mk):
+                continue
+            try:
+                parts = open(_mk, encoding="utf-8").read().strip().split(":")
+                if len(parts) == 3 \
+                        and parts[0] + ":" + parts[1] == fingerprint \
+                        and int(parts[2]) >= want:
+                    status("分離済みの音声を使います")
+                    return vocals, accomp
+            except Exception:
+                pass
     cmd = [sys.executable, "-m", "demucs", "-n", "htdemucs",
            "--two-stems", "vocals", "--shifts", str(want),
            "-o", demucs_out, wav]
@@ -178,6 +226,65 @@ def separate_stems(wav, workdir, shifts=1, fingerprint=""):
         except Exception:
             pass
     return (vocals, accomp)
+
+
+def separate_stems_multi(wav, workdir, shifts=1, fingerprint=""):
+    """Demucs で4ステム (vocals/drums/bass/other) に分離し、各パスと
+    伴奏 (ドラム+ベース+その他) のパスを dict で返す。"""
+    demucs_out = os.path.join(workdir, "demucs")
+    track_dir = os.path.join(demucs_out, "htdemucs", "input")
+    names = ("vocals", "drums", "bass", "other")
+    paths = {n: os.path.join(track_dir, f"{n}.wav") for n in names}
+    accomp = os.path.join(track_dir, "no_vocals.wav")
+    marker = os.path.join(demucs_out, "source4.txt")
+    want = max(1, int(shifts))
+
+    def _cached():
+        if not fingerprint:
+            return False
+        if not all(os.path.exists(p) for p in paths.values()):
+            return False
+        if not os.path.exists(accomp) or not os.path.exists(marker):
+            return False
+        try:
+            parts = open(marker, encoding="utf-8").read().strip().split(":")
+            return len(parts) == 3 \
+                and parts[0] + ":" + parts[1] == fingerprint \
+                and int(parts[2]) >= want
+        except Exception:
+            return False
+
+    if _cached():
+        status("分離済みの音声を使います")
+    else:
+        cmd = [sys.executable, "-m", "demucs", "-n", "htdemucs",
+               "--shifts", str(want), "-o", demucs_out, wav]
+        r = run(cmd)
+        if r.returncode != 0:
+            raise RuntimeError(
+                "分離に失敗しました: " + (r.stderr or "")[-400:])
+        for n, p in paths.items():
+            if not os.path.exists(p):
+                raise RuntimeError(f"分離結果 ({n}) が見つかりませんでした")
+        # 伴奏 = ドラム+ベース+その他 (ミキサーや歌わせる側でも使う)
+        ff = ffmpeg_exe()
+        r = run([ff, "-y", "-v", "error",
+                 "-i", paths["drums"], "-i", paths["bass"],
+                 "-i", paths["other"],
+                 "-filter_complex",
+                 "amix=inputs=3:duration=first:normalize=0",
+                 "-ac", "2", "-ar", "44100", accomp])
+        if r.returncode != 0 or not os.path.exists(accomp):
+            raise RuntimeError("伴奏の合成に失敗しました")
+        if fingerprint:
+            try:
+                with open(marker, "w", encoding="utf-8") as f:
+                    f.write(f"{fingerprint}:{want}")
+            except Exception:
+                pass
+    result = dict(paths)
+    result["accomp"] = accomp
+    return result
 
 
 def do_sep_preview(args):
@@ -1420,13 +1527,21 @@ def do_vc_compare(wav, workdir, outdir, stem_name, fmt, args):
 
 
 def do_separate(wav, workdir, outdir, stem_name, fmt, shifts=1,
-                fingerprint=""):
+                fingerprint="", stems=2):
     status("声と音楽を分けています…（数分かかることがあります）")
     progress(20)
-    vocals, accomp = separate_stems(wav, workdir, shifts, fingerprint)
-    progress(85)
     results = []
-    for src, label in ((vocals, "ボーカル"), (accomp, "伴奏")):
+    if int(stems) == 4 and SEP_ENGINE != "roformer":
+        multi = separate_stems_multi(wav, workdir, shifts, fingerprint)
+        pairs = ((multi["vocals"], "ボーカル"),
+                 (multi["drums"], "ドラム"),
+                 (multi["bass"], "ベース"),
+                 (multi["other"], "その他"))
+    else:
+        vocals, accomp = separate_stems(wav, workdir, shifts, fingerprint)
+        pairs = ((vocals, "ボーカル"), (accomp, "伴奏"))
+    progress(85)
+    for src, label in pairs:
         if not os.path.exists(src):
             continue
         dst = os.path.join(outdir, f"{stem_name}_{label}.{fmt}")
@@ -1531,6 +1646,9 @@ def main():
     ap.add_argument("--sensitivity", default="normal",
                     choices=["few", "normal", "many"])
     ap.add_argument("--shifts", type=int, default=1)
+    ap.add_argument("--stems", type=int, default=2)
+    ap.add_argument("--sep-engine", default="demucs",
+                    choices=["demucs", "roformer"])
     ap.add_argument("--midi")
     ap.add_argument("--out")
     ap.add_argument("--maxsec", type=int, default=0)
@@ -1562,6 +1680,8 @@ def main():
     ap.add_argument("--avol", type=int, default=100)
     ap.add_argument("--base")
     args = ap.parse_args()
+    global SEP_ENGINE
+    SEP_ENGINE = args.sep_engine
 
     try:
         # v1.3.0 で廃止したモード (ピアノ化・ギター化・楽譜化と、その
@@ -1606,7 +1726,7 @@ def main():
         fingerprint = _fingerprint(args.input)
         if args.mode == "separate":
             do_separate(wav, workdir, args.outdir, stem_name, args.format,
-                        args.shifts, fingerprint)
+                        args.shifts, fingerprint, stems=args.stems)
         elif args.mode == "zunda":
             if args.zunda_engine == "score":
                 do_zunda(wav, workdir, args.outdir, stem_name, args.format,
