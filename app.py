@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.6.2"
+APP_VERSION = "2.6.3"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -395,6 +395,9 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.6.3", [
+        "カラーピッカーをドラッグするとウィンドウが一緒に動いてしまう問題を直しました",
+    ]),
     ("2.6.2", [
         "設定「見た目」のボタンの色を、カラーピッカーで選べるようにしました",
         "背景カラーの設定をなくしました",
@@ -2268,6 +2271,8 @@ class App(_Base):
             w = e.widget
             depth = 0
             while w is not None and depth < 8:
+                if getattr(w, "_no_drag", False):
+                    return
                 if isinstance(w, blocked):
                     return
                 if w is getattr(self, "drop_frame", None):
@@ -2685,10 +2690,12 @@ class App(_Base):
         st["hueimg"] = _hue_image()
         svimg_id = sv.create_image(0, 0, anchor="nw", image=st["svimg"])
         hue.create_image(0, 0, anchor="nw", image=st["hueimg"])
-        svmark = sv.create_oval(0, 0, 12, 12, outline="#FFFFFF",
-                                width=2)
-        huemark = hue.create_line(0, 0, 0, HH, fill="#FFFFFF",
-                                  width=2)
+        svmark_o = sv.create_oval(0, 0, 20, 20,
+                                  outline="#333333", width=1)
+        svmark = sv.create_oval(2, 2, 18, 18, outline="#FFFFFF",
+                                width=2, fill=hexcolor)
+        huemark = hue.create_oval(0, 1, 14, 15, outline="#FFFFFF",
+                                  width=2, fill=hexcolor)
 
         def _hex():
             r, g, b = colorsys.hsv_to_rgb(*st["hsv"])
@@ -2699,8 +2706,11 @@ class App(_Base):
         def _markers():
             _h, _s, _v = st["hsv"]
             _x, _y = _s * (W - 1), (1 - _v) * (H - 1)
-            sv.coords(svmark, _x - 6, _y - 6, _x + 6, _y + 6)
-            hue.coords(huemark, _h * (W - 1), 0, _h * (W - 1), HH)
+            sv.coords(svmark_o, _x - 10, _y - 10,
+                      _x + 10, _y + 10)
+            sv.coords(svmark, _x - 8, _y - 8, _x + 8, _y + 8)
+            _hx = _h * (W - 1)
+            hue.coords(huemark, _hx - 7, 1, _hx + 7, HH - 1)
 
         def _sync_entries():
             hx = _hex()
@@ -2714,6 +2724,17 @@ class App(_Base):
                     rents[k].delete(0, "end")
                     rents[k].insert(0, str(val))
                 prev.configure(fg_color=hx)
+                try:
+                    sv.itemconfig(svmark, fill=hx)
+                    _hr, _hg, _hb = colorsys.hsv_to_rgb(
+                        st["hsv"][0], 1.0, 1.0)
+                    hue.itemconfig(
+                        huemark,
+                        fill="#%02X%02X%02X" % (int(_hr * 255),
+                                                int(_hg * 255),
+                                                int(_hb * 255)))
+                except Exception:
+                    pass
             finally:
                 st["busy"] = False
 
@@ -2750,11 +2771,15 @@ class App(_Base):
             st["hsv"][1] = min(1.0, max(0.0, e.x / (W - 1)))
             st["hsv"][2] = min(1.0, max(0.0, 1.0 - e.y / (H - 1)))
             _changed()
+            return "break"
 
         def _hue_press(e):
             st["hsv"][0] = min(1.0, max(0.0, e.x / (W - 1)))
             _changed(regen=True)
+            return "break"
 
+        sv._no_drag = True
+        hue._no_drag = True
         sv.bind("<Button-1>", _sv_press)
         sv.bind("<B1-Motion>", _sv_press)
         hue.bind("<Button-1>", _hue_press)
