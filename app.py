@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.6.4"
+APP_VERSION = "2.6.5"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -395,6 +395,9 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.6.5", [
+        "スクロールバーやボタンが操作しにくかった問題と、画面を切り替えるとウィンドウの位置が戻ってしまう問題を直しました",
+    ]),
     ("2.6.4", [
         "ボタンの色のカラーピッカーを、丸い色の輪（色相環）タイプに変えました",
     ]),
@@ -2270,7 +2273,7 @@ class App(_Base):
                        _ctk.CTkEntry, _ctk.CTkOptionMenu,
                        _ctk.CTkCheckBox, _ctk.CTkRadioButton,
                        _ctk.CTkSwitch, _ctk.CTkTextbox,
-                       _ctk.CTkSegmentedButton)
+                       _ctk.CTkSegmentedButton, _ctk.CTkScrollbar)
             w = e.widget
             depth = 0
             while w is not None and depth < 8:
@@ -2469,6 +2472,7 @@ class App(_Base):
                 b = ctk.CTkButton(
                     parent, text=t, width=w, height=22,
                     corner_radius=0, fg_color=BTN_BG,
+                    hover_color="#2A3644", text_color=TEXT,
                     border_color=BTN_BORDER, border_width=1,
                     command=lambda vv=v: cmd(vv))
                 b.pack(side="left", padx=2)
@@ -5860,9 +5864,42 @@ class App(_Base):
 
     def _chip(self, btn, selected):
         if selected:
-            btn.configure(fg_color=ACCENT, text_color=ACCENT_TEXT, border_color=ACCENT)
+            btn.configure(fg_color=ACCENT, text_color=ACCENT_TEXT, border_color=ACCENT,
+                          hover_color=HOVER_BLUE)
         else:
-            btn.configure(fg_color=BTN_BG, text_color=TEXT, border_color=BTN_BORDER)
+            btn.configure(fg_color=BTN_BG, text_color=TEXT, border_color=BTN_BORDER,
+                          hover_color="#2A3644")
+
+    def _fix_default_hovers(self):
+        """hover_color 未指定のボタンに残る CTk 既定の濃紺
+        (#144870) を、テーマに合う色へ置き換える。"""
+        try:
+            import customtkinter as _c3
+
+            def walk(w):
+                try:
+                    if isinstance(w, _c3.CTkButton):
+                        hv = w.cget("hover_color")
+                        if isinstance(hv, str) and \
+                                hv.upper() == "#144870":
+                            fg = w.cget("fg_color")
+                            if isinstance(fg, str) and \
+                                    fg.upper() == ACCENT.upper():
+                                w.configure(hover_color=HOVER_BLUE)
+                            else:
+                                w.configure(hover_color="#2A3644")
+                except Exception:
+                    pass
+                try:
+                    kids = w.winfo_children()
+                except Exception:
+                    kids = []
+                for k in kids:
+                    walk(k)
+
+            walk(self)
+        except Exception:
+            pass
 
     def _set_mode(self, key):
         if key == "settings":
@@ -5897,14 +5934,7 @@ class App(_Base):
             self.step2_label.pack_forget()
             try:
                 _sz = (600, 740)
-                if self.winfo_viewable():
-                    _y = max(0, (self.winfo_screenheight()
-                                 - _sz[1]) // 2 - 30)
-                    self.geometry(
-                        f"{_sz[0]}x{_sz[1]}"
-                        f"+{self.winfo_x()}+{_y}")
-                else:
-                    self.geometry(f"{_sz[0]}x{_sz[1]}")
+                self.geometry(f"{_sz[0]}x{_sz[1]}")
             except Exception:
                 pass
             self._refresh_model_menus()
@@ -5915,6 +5945,7 @@ class App(_Base):
                                   text_color="#04222B")
                 else:
                     _sb.configure(fg_color=PANEL, text_color=TEXT)
+        self._fix_default_hovers()
         self._set_key(self.key_shift)
         self._set_fmt(self.fmt)
         self._set_sep_quality(self.sep_shifts)
