@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.5.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -324,6 +324,7 @@ SETUP_STEP_LABELS = {
     "rvc_venv": "RVC の変換部品の構築",
     "rvc_models_dl": "RVC ベースモデルのダウンロード",
     "vbcable": "仮想オーディオケーブル（VB-CABLE）の導入",
+    "roformer": "高品質分離（Roformer）の構築",
 }
 
 # 表示用の容量はインストーラーの表記 (9.9 GB / +0.8 GB / +5.5 GB) に合わせる
@@ -342,11 +343,35 @@ SETUP_GROUPS = [
      "desc": "変換した声を Discord などの通話アプリに送れるようになります"
              "（リアルタイム変換をボイスチェンジャーとして使う場合に必要です）",
      "steps": ["vbcable"]},
+    {"key": "roformer", "title": "高品質分離（Roformer）",
+     "size": "約 6 GB",
+     "desc": "音声分離をいちばん高品質なモデル（BS-Roformer）で行える"
+             "ようになります（分離の画面で「高品質」を選ぶと使えます。"
+             "きれいに分けられますが、1曲に数分かかります）",
+     "steps": ["roformer"]},
 ]
 
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.5.0", [
+        "音声分離に「高品質（Roformer）」モードを追加しました（分離エンジンの切替。部品は設定の「追加セットアップ」から入れられます）",
+        "高品質は伴奏の漏れが少なくきれいに分けられますが、1曲に数分かかります",
+    ]),
+    ("2.4.0", [
+        "音声分離で「4つに分ける」が選べるようになりました（歌声・ドラム・ベース・その他）",
+        "リアルタイム変換に「リバーブ」と「雑音除去」を追加しました",
+        "「キューに追加」で、分離・歌わせる・学習を予約して順番に実行できるようになりました",
+    ]),
+    ("2.3.2", [
+        "設定の画面をスクロールできるようにしました（ホットキー設定が見えなくなっていたため）",
+        "更新内容のウィンドウをドラッグしたときのちらつきを直しました",
+    ]),
+    ("2.3.1", [
+        "設定の「更新内容」をボタンから開く形にしました",
+        "「モデルファイルを開く」はモデル置き場のフォルダを開くようにしました",
+        "更新内容のウィンドウを余白からも動かせるようにしました",
+    ]),
     ("2.3.0", [
         "エラーが出たときに、その場でレポートを送るボタンを表示するようにしました",
         "レポート・要望の入力欄を広くしました（5行くらい）",
@@ -519,6 +544,10 @@ def _setup_step_done(step):
             return "True" in (out.stdout or "")
         except Exception:
             return False
+    if step == "roformer":
+        return os.path.exists(os.path.join(
+            BASE, "sep_venv", "Scripts", "python.exe")) and bool(
+            glob.glob(os.path.join(BASE, "sep_models", "*.ckpt")))
     return False
 
 
@@ -691,6 +720,8 @@ class App(_Base):
         self.fmt = self.settings.get("format", "mp3")
         self.key_shift = int(self.settings.get("key", 0))
         self.sep_shifts = str(self.settings.get("sep_shifts", "1"))
+        self.sep_stems = str(self.settings.get("sep_stems", "2"))
+        self.sep_engine = str(self.settings.get("sep_engine", "demucs"))
         self.vc_source = self.settings.get("vc_source", "song")
         if self.vc_source not in ("song", "own"):
             self.vc_source = "song"
@@ -758,6 +789,15 @@ class App(_Base):
             self.rt_gate = float(self.settings.get("rt_gate", -50))
         except Exception:
             self.rt_gate = -50.0
+        try:
+            self.rt_reverb = float(self.settings.get("rt_reverb", 0.0))
+        except Exception:
+            self.rt_reverb = 0.0
+        try:
+            self.rt_nr_strength = float(
+                self.settings.get("rt_nr_strength", 0.0))
+        except Exception:
+            self.rt_nr_strength = 0.0
         try:
             self.rt_block = float(self.settings.get("rt_block", 0.25))
         except Exception:
@@ -856,6 +896,8 @@ class App(_Base):
         self.input_paths = []
         self.batch_queue = []
         self.batch_total = 0
+        self.job_queue = []          # 予約ジョブ [{cmd, label, mode}]
+        self._queue_current = None   # 実行中のキュージョブ
         self.proc = None
         self.job_kind = None
         self.setup_running = False  # 追加セットアップ実行中フラグ
@@ -1128,7 +1170,7 @@ class App(_Base):
             _st_color = {"done": GREEN, "partial": STATUS_ORANGE,
                          "none": STATUS_RED}
             _st_short = {"engine": "分離", "seedvc": "キャラ歌唱",
-                         "rvc": "RVC"}
+                         "rvc": "RVC", "roformer": "高品質"}
             for g in reversed(SETUP_GROUPS):
                 key = g["key"]
                 try:
@@ -2250,7 +2292,7 @@ class App(_Base):
         _st_color = {"done": GREEN, "partial": STATUS_ORANGE,
                      "none": STATUS_RED}
         _st_short = {"engine": "分離", "seedvc": "キャラ歌唱",
-                     "rvc": "RVC"}
+                     "rvc": "RVC", "roformer": "高品質"}
         for g in reversed(SETUP_GROUPS):
             key = g["key"]
             try:
@@ -2286,11 +2328,22 @@ class App(_Base):
             state="disabled", command=self._cancel_job)
         self.cancel_btn.pack(side="left", padx=(8, 0))
         self.fonts.append((self.cancel_btn, 12, "bold"))
+        self.queue_btn = ctk.CTkButton(
+            srow, text="キューに追加", width=104, height=28,
+            corner_radius=0, fg_color=BTN_BG,
+            border_color=BTN_BORDER, border_width=1,
+            command=self._enqueue_current)
+        self.queue_btn.pack(side="left", padx=(8, 0))
+        self.fonts.append((self.queue_btn, 12, "bold"))
         lrow = ctk.CTkFrame(foot, fg_color=PANEL)
         lrow.pack(fill="x", padx=10, pady=(3, 0))
         self.status_label = self._label(lrow, "待機中", 12, "bold",
                                         ACCENT)
         self.status_label.pack(side="left")
+        self.queue_label = self._label(lrow, "", 11, "normal", ACCENT)
+        self.queue_label.pack(side="left", padx=(10, 0))
+        self.queue_label.bind(
+            "<Button-1>", lambda e: self._show_queue_dialog())
         self.retry_btn = ctk.CTkButton(
             lrow, text="もう一度試す", width=104, height=24,
             corner_radius=0, fg_color=BTN_BG,
@@ -2383,6 +2436,21 @@ class App(_Base):
                                  self._set_sep_quality, w=76)
         self._label(P, "高精度は時間がかかります", 10, "normal",
                     SUB).pack(anchor="w", padx=10, pady=(0, 4))
+        hair()
+        r = row("分ける数")
+        self.sep_stem_buttons = chips(
+            r, (("2", "2つ"), ("4", "4つ")), self._set_sep_stems, w=76)
+        self._label(P, "4つは歌声・ドラム・ベース・その他に分けます"
+                    "（音声分離のとき）", 10, "normal",
+                    SUB).pack(anchor="w", padx=10, pady=(0, 4))
+        hair()
+        r = row("分離エンジン")
+        self.sep_engine_buttons = chips(
+            r, (("demucs", "標準"), ("roformer", "高品質")),
+            self._set_sep_engine, w=76)
+        self.sep_engine_note = self._label(
+            P, "標準は今までの分離です", 10, "normal", SUB)
+        self.sep_engine_note.pack(anchor="w", padx=10, pady=(0, 4))
         # 変換元の選択 (現行コードでは常に非表示だが、参照に備えて
         # 属性だけは通常版と同じに作っておく)
         self.vc_row = ctk.CTkFrame(P, fg_color=PANEL)
@@ -2701,14 +2769,48 @@ class App(_Base):
         cb.pack(side="left")
         self.fonts.append((cb, 12, "bold"))
         dlg.geometry("490x430")
+        # 余白ドラッグ (単一実装): シェル側の dlg 級 binding は外し、
+        # テキスト欄の中身も含む全子孫に同じハンドラを付ける。
+        # (2系統あるとオフセットが競合して上下にちらつく)
+        try:
+            dlg.unbind("<ButtonPress-1>")
+            dlg.unbind("<B1-Motion>")
+        except Exception:
+            pass
+        _drag2 = {"x": 0, "y": 0}
+
+        def _ds2(e):
+            _drag2["x"] = e.x_root - dlg.winfo_x()
+            _drag2["y"] = e.y_root - dlg.winfo_y()
+
+        def _dm2(e):
+            dlg.geometry(
+                f"+{e.x_root - _drag2['x']}"
+                f"+{e.y_root - _drag2['y']}")
+        dlg.bind("<ButtonPress-1>", _ds2)
+        dlg.bind("<B1-Motion>", _dm2)
+
+        def _bind_drag(w):
+            for _ch in w.winfo_children():
+                if not isinstance(_ch, ctk.CTkButton):
+                    try:
+                        _ch.bind("<ButtonPress-1>", _ds2)
+                        _ch.bind("<B1-Motion>", _dm2)
+                    except Exception:
+                        pass
+                    _bind_drag(_ch)
+        _bind_drag(dlg)
         dlg.lift()
         dlg.focus_force()
 
     def _build_settings_panel(self, parent):
         """MOD: 設定ビュー (別ウィンドウではなくメニュー内に出す)。"""
-        P = ctk.CTkFrame(parent, fg_color=PANEL2,
-                         border_color=BORDER, border_width=1,
-                         corner_radius=0)
+        P = ctk.CTkScrollableFrame(
+            parent, fg_color=PANEL2, border_color=BORDER,
+            border_width=1, corner_radius=0,
+            scrollbar_fg_color=PANEL2,
+            scrollbar_button_color=BTN_BG,
+            scrollbar_button_hover_color=ACCENT)
         self.settings_panel = P
 
         def hair():
@@ -2817,26 +2919,14 @@ class App(_Base):
         self.fonts.append((rb, 11, "bold"))
         hair()
         head("更新内容")
-        _cl_labels = []
-        _vlab = self._label(
+        self._label(
             P, f"今のバージョンは v{APP_VERSION} です。",
-            11, "normal", SUB, wraplength=430)
-        _vlab.pack(anchor="w", padx=10, pady=(0, 3))
-        _cl_labels.append(_vlab)
-        for _ln in (CHANGELOG[0][1] if CHANGELOG else []):
-            _nlab = self._label(P, "・" + _ln, 11, "normal",
-                                wraplength=430)
-            _nlab.pack(anchor="w", padx=14, pady=(0, 1))
-            _cl_labels.append(_nlab)
-        for _lb in _cl_labels:
-            _lb.bind(
-                "<Button-1>",
-                lambda e: self._show_changelog_dialog(
-                    self._changelog_entries()))
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(0, 3))
         urow = ctk.CTkFrame(P, fg_color=PANEL2)
         urow.pack(anchor="w", padx=10, pady=(2, 2))
         ub = ctk.CTkButton(
-            urow, text="すべての更新内容を見る", width=200,
+            urow, text="更新内容を確認", width=200,
             height=26, corner_radius=0, fg_color=BTN_BG,
             border_color=BTN_BORDER, border_width=1,
             command=lambda: self._show_changelog_dialog(
@@ -3050,6 +3140,15 @@ class App(_Base):
             "入力音量", -20, 20, 40, self.rt_gain_db,
             self._rt_set_gain_db,
             lambda v: f"{int(round(v)):+d} dB")
+        self.rt_reverb_slider, self.rt_reverb_label = slider_row(
+            "リバーブ", 0, 0.5, 50, self.rt_reverb,
+            self._rt_set_reverb,
+            lambda v: f"{int(round(float(v) * 100))}%")
+        self.rt_nr_slider, self.rt_nr_label = slider_row(
+            "雑音除去", 0, 1, 20, self.rt_nr_strength,
+            self._rt_set_nr,
+            lambda v: "OFF" if float(v) < 0.03
+            else f"{int(round(float(v) * 100))}%")
 
         def chip_row(title, items, setter):
             hair()
@@ -3424,6 +3523,31 @@ class App(_Base):
         self._rt_set_pitch(pitch)
         self._rt_set_index_rate(index)
         self._rt_set_protect(protect)
+
+    def _rt_set_reverb(self, v):
+        self.rt_reverb = float(v)
+        try:
+            self.rt_reverb_label.configure(
+                text=f"{int(round(self.rt_reverb * 100))}%")
+        except Exception:
+            pass
+        self.settings["rt_reverb"] = self.rt_reverb
+        save_settings(self.settings)
+        self._rt_send(f"reverb={self.rt_reverb}")
+
+    def _rt_set_nr(self, v):
+        self.rt_nr_strength = float(v)
+        try:
+            self.rt_nr_label.configure(
+                text="OFF" if self.rt_nr_strength < 0.03
+                else f"{int(round(self.rt_nr_strength * 100))}%")
+        except Exception:
+            pass
+        self.settings["rt_nr_strength"] = self.rt_nr_strength
+        save_settings(self.settings)
+        self._rt_send(
+            f"nr={1 if self.rt_nr_strength >= 0.03 else 0}")
+        self._rt_send(f"nr_strength={self.rt_nr_strength}")
 
     def _rt_set_gate(self, v):
         self.rt_gate = float(int(round(float(v))))
@@ -4875,6 +4999,9 @@ class App(_Base):
                "--protect", str(self.rt_protect),
                "--gate", str(self.rt_gate),
                "--gain-db", str(self.rt_gain_db),
+               "--reverb", str(self.rt_reverb),
+               "--nr", "1" if self.rt_nr_strength >= 0.03 else "0",
+               "--nr-strength", str(self.rt_nr_strength),
                "--block", str(self.rt_block),
                "--device", self.process_device,
                "--output-device", str(out_idx)]
@@ -5334,6 +5461,8 @@ class App(_Base):
         self._set_key(self.key_shift)
         self._set_fmt(self.fmt)
         self._set_sep_quality(self.sep_shifts)
+        self._set_sep_stems(self.sep_stems)
+        self._set_sep_engine(self.sep_engine)
         if self.mode == "separate":
             self.fmt_note.configure(text="ボーカルと伴奏の2ファイルができます")
         elif self.mode == "zunda":
@@ -5372,7 +5501,8 @@ class App(_Base):
         else:
             self.train_panel.pack_forget()
         if self.mode == "settings":
-            self.settings_panel.pack(fill="x", pady=(0, 12))
+            self.settings_panel.pack(fill="both", expand=True,
+                                     pady=(0, 12))
         else:
             self.settings_panel.pack_forget()
         # カスタム設定は学習・リアルタイム変換では使わないので隠す
@@ -5437,6 +5567,28 @@ class App(_Base):
         save_settings(self.settings)
         for qv, b in getattr(self, "sep_buttons", {}).items():
             self._chip(b, qv == self.sep_shifts)
+
+    def _set_sep_stems(self, v):
+        self.sep_stems = str(v)
+        self.settings["sep_stems"] = self.sep_stems
+        save_settings(self.settings)
+        for sv, b in getattr(self, "sep_stem_buttons", {}).items():
+            self._chip(b, sv == self.sep_stems)
+
+    def _set_sep_engine(self, v):
+        self.sep_engine = str(v)
+        self.settings["sep_engine"] = self.sep_engine
+        save_settings(self.settings)
+        for ev, b in getattr(self, "sep_engine_buttons", {}).items():
+            self._chip(b, ev == self.sep_engine)
+        note = getattr(self, "sep_engine_note", None)
+        if note is not None:
+            if self.sep_engine == "roformer":
+                note.configure(
+                    text="高品質は1曲に数分かかります"
+                         "（分ける数は2つになります）")
+            else:
+                note.configure(text="標準は今までの分離です")
 
     def _set_vc_source(self, v):
         # 2026-11-27: 「① どっちを変換する？」は Suzu の指示で削除。
@@ -5760,16 +5912,10 @@ class App(_Base):
             self._set_rvc_model(name)
 
     def _open_rvc_model_folder(self):
-        """選択中の学習モデルのフォルダをエクスプローラで開く。
-        モデル未選択・フォルダが無いときは rvc_models フォルダ自体を開く。"""
+        """rvc_models フォルダをエクスプローラで開く。"""
         try:
             os.makedirs(RVC_MODELS_DIR, exist_ok=True)
-            target = RVC_MODELS_DIR
-            if self.rvc_model:
-                cand = os.path.join(RVC_MODELS_DIR, self.rvc_model)
-                if os.path.isdir(cand):
-                    target = cand
-            os.startfile(target)
+            os.startfile(RVC_MODELS_DIR)
         except Exception:
             pass
 
@@ -6644,7 +6790,7 @@ class App(_Base):
                 pass
             cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
                    "-WindowStyle", "Hidden", "-File", SETUP_SCRIPT,
-                   "-Root", SETUP_ROOT, "-Components", "engine,seedvc,rvc,vbcable",
+                   "-Root", SETUP_ROOT, "-Components", "engine,seedvc,rvc,vbcable,roformer",
                    "-Step", step, "-NoPause"]
             try:
                 rc = subprocess.run(
@@ -6762,6 +6908,108 @@ class App(_Base):
             pass
 
     # ---------- ジョブ実行 ----------
+    # ---------- ジョブキュー (v2.4.0) ----------
+    def _queue_refresh_label(self):
+        try:
+            n = len(getattr(self, "job_queue", []))
+            self.queue_label.configure(
+                text=f"キュー {n}件" if n else "")
+        except Exception:
+            pass
+
+    def _queue_label_for_current(self):
+        base = os.path.basename(self.input_path or "")
+        if self.mode == "train":
+            return f"学習：{getattr(self, 'train_name', '')}"
+        if self.mode == "zunda":
+            if self.sing_engine == "rvc":
+                return f"歌わせる：{base}（{self.rvc_model}）"
+            return f"歌わせる：{base}"
+        if self.mode == "separate":
+            return f"分離{self.sep_stems}つ：{base}"
+        return base
+
+    def _enqueue_current(self):
+        if self.mode in ("realtime", "record", "settings"):
+            messagebox.showinfo(
+                "VOXFORGE",
+                "キューに入れられるのは音声分離・歌わせる・学習だけです")
+            return
+        if not self.input_path:
+            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            return
+        cmd = self._build_main_cmd()
+        if cmd is None:
+            return
+        self.job_queue.append(
+            {"cmd": cmd, "label": self._queue_label_for_current(),
+             "mode": self.mode})
+        self._queue_refresh_label()
+        self.status_label.configure(
+            text=f"キューに入れました（{len(self.job_queue)}件待ち）")
+        if not self.proc:
+            self._queue_next()
+
+    def _queue_next(self):
+        if self.proc or not getattr(self, "job_queue", None):
+            return
+        entry = self.job_queue.pop(0)
+        self._queue_current = entry
+        self._queue_refresh_label()
+        if self._launch(entry["cmd"], "main"):
+            try:
+                self.start_btn.configure(state="disabled",
+                                         text="変換中…")
+            except Exception:
+                pass
+            self.progress.set(0)
+            self.status_label.configure(
+                text=f"キューの処理中：{entry['label']}"
+                     f"（残り{len(self.job_queue)}件）")
+        else:
+            self._queue_current = None
+
+    def _show_queue_dialog(self):
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("キュー")
+        dlg.geometry("440x360")
+        self._mod_dialog_shell(dlg, "キュー")
+        body = ctk.CTkFrame(dlg, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=14, pady=(8, 4))
+        qlines = []
+        cur = getattr(self, "_queue_current", None)
+        if cur:
+            qlines.append("処理中：" + cur["label"])
+        for i, e in enumerate(getattr(self, "job_queue", []), 1):
+            qlines.append(f"{i}. {e['label']}")
+        tb = ctk.CTkTextbox(body, wrap="word", fg_color=ENTRY_BG,
+                            text_color=TEXT, corner_radius=0)
+        tb.pack(fill="both", expand=True)
+        tb.insert("1.0", "\n".join(qlines) if qlines
+                  else "キューは空です")
+        tb.configure(state="disabled")
+        brow = ctk.CTkFrame(dlg, fg_color="transparent")
+        brow.pack(fill="x", padx=14, pady=(4, 12))
+
+        def _clear():
+            self.job_queue = []
+            self._queue_refresh_label()
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+        ctk.CTkButton(
+            brow, text="全部消す", width=100, height=28, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=_clear).pack(side="left")
+        ctk.CTkButton(
+            brow, text="閉じる", width=100, height=28, corner_radius=0,
+            fg_color=ACCENT, hover_color=HOVER_BLUE,
+            text_color="#FFFFFF",
+            command=dlg.destroy).pack(side="right")
+        dlg.lift()
+        dlg.focus_force()
+
     def _launch(self, cmd, kind):
         if self.proc:
             return False
@@ -6803,6 +7051,9 @@ class App(_Base):
             return
         self.batch_queue = []
         self.batch_total = 0
+        self.job_queue = []
+        self._queue_current = None
+        self._queue_refresh_label()
         try:
             subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                            creationflags=subprocess.CREATE_NO_WINDOW,
@@ -6870,19 +7121,19 @@ class App(_Base):
             self.batch_total = 0
         self._launch_main()
 
-    def _launch_train(self):
+    def _train_cmd(self):
         """モデル学習の開始: 環境とモデル名を確かめてから engine を回す。
         同名モデルがあるときは上書き確認を出す (勝手に消さない)。"""
         if not self._train_env_available():
             messagebox.showinfo(
                 "VOXFORGE",
                 "学習の実行環境が見つかりません（この PC では学習できません）")
-            return
+            return None
         name = self.train_name_entry.get().strip()
         if not name:
             messagebox.showinfo("VOXFORGE",
                                 "モデルの名前を入れてね")
-            return
+            return None
         if len(name) > 40 or \
                 re.search(r'[/:*?"<>|]', name) or \
                 "\\" in name or \
@@ -6896,7 +7147,7 @@ class App(_Base):
                 "モデルの名前は40文字までにしてね。"
                 "ファイル名に使えない文字 "
                 "( \\ / : * ? \" < > | ) は使えません")
-            return
+            return None
         self.train_name = name
         if self.material_warnings \
                 and self._material_path == self.input_path:
@@ -6905,7 +7156,7 @@ class App(_Base):
                     "素材チェックで気になる点があります。\n・"
                     + "\n・".join(self.material_warnings)
                     + "\n\nこのまま学習しますか？"):
-                return
+                return None
         overwrite = 0
         applio_logs = os.path.join(os.path.dirname(BASE), "rvc",
                                    "Applio", "logs", name)
@@ -6915,7 +7166,7 @@ class App(_Base):
                     "VOXFORGE",
                     f"「{name}」という名前のモデルがもうあります。\n"
                     "消して新しく学習し直しますか？"):
-                return
+                return None
             overwrite = 1
         cmd = [VENV_PY, ENGINE, "--input", self.input_path,
                "--mode", "train_rvc",
@@ -6924,6 +7175,13 @@ class App(_Base):
                "--train-gender", self.train_gender,
                "--train-epochs", str(self.train_epochs),
                "--train-overwrite", str(overwrite)]
+        return cmd
+
+    def _launch_train(self):
+        """モデル学習の開始 (検証とコマンド組み立ては _train_cmd)。"""
+        cmd = self._train_cmd()
+        if cmd is None:
+            return
         if self._launch(cmd, "main"):
             self.start_btn.configure(state="disabled", text="学習中…")
             self.progress.set(0)
@@ -6933,19 +7191,21 @@ class App(_Base):
                 _rr.pack_forget()
             self.status_label.configure(text="学習をはじめます…")
 
-    def _launch_main(self):
-        os.makedirs(OUTDIR, exist_ok=True)
-        self._stop_sound()
+    def _build_main_cmd(self):
+        """現在のモード・設定からエンジンコマンドを組み立てる。
+        検証で止まる場合は None。学習は _train_cmd が担当。"""
         if self.mode == "train":
-            self._launch_train()
-            return
+            return self._train_cmd()
         cmd = [VENV_PY, ENGINE, "--input", self.input_path,
                "--mode", self.mode,
                "--format", self.fmt, "--outdir", OUTDIR,
-               "--shifts", self.sep_shifts] + self._settings_args()
+               "--shifts", self.sep_shifts,
+               "--sep-engine", self.sep_engine] + self._settings_args()
+        if self.mode == "separate":
+            cmd += ["--stems", self.sep_stems]
         if self.mode == "zunda":
             if self.sing_engine == "rvc" and self._rvc_blocked():
-                return
+                return None
             cmd += ["--vc-source", self.vc_source,
                     "--vc-trim", "1" if self.vc_trim else "0",
                     "--vc-steps", str(self.vc_steps),
@@ -6960,6 +7220,17 @@ class App(_Base):
                 ref = self._current_vc_ref()
                 if ref:
                     cmd += ["--vc-ref", ref]
+        return cmd
+
+    def _launch_main(self):
+        os.makedirs(OUTDIR, exist_ok=True)
+        self._stop_sound()
+        if self.mode == "train":
+            self._launch_train()
+            return
+        cmd = self._build_main_cmd()
+        if cmd is None:
+            return
         if self._launch(cmd, "main"):
             self.start_btn.configure(state="disabled", text="変換中…")
             self.progress.set(0)
@@ -7700,7 +7971,10 @@ class App(_Base):
                             self._show_mixer()
                             self.after(400, self._mix_preview)
                     if finished == "main":
-                        if self.mode == "train":
+                        if self.mode == "train" or (
+                                getattr(self, "_queue_current", None)
+                                and self._queue_current.get("mode")
+                                == "train"):
                             # 学習でできたモデルを、再起動なしで
                             # 歌わせる側のプルダウンに出す
                             self.rvc_models = scan_rvc_models()
@@ -7718,9 +7992,12 @@ class App(_Base):
                                  f"{_ellipsis_mid(os.path.basename(batch_next), 44)}",
                             text_color=TEXT)
                         self.after(800, self._launch_main)
+                    elif getattr(self, "job_queue", None):
+                        self.after(800, self._queue_next)
                     if self.mix_pending:
                         self.mix_pending = False
                         self._mix_preview()
+                    self._queue_current = None
                 elif line.startswith("__PLAYWAV__ "):
                     try:
                         pth, lp = line[len("__PLAYWAV__ "):].rsplit("|", 1)
