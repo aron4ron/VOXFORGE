@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.6.3"
+APP_VERSION = "2.6.4"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -395,6 +395,9 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.6.4", [
+        "ボタンの色のカラーピッカーを、丸い色の輪（色相環）タイプに変えました",
+    ]),
     ("2.6.3", [
         "カラーピッカーをドラッグするとウィンドウが一緒に動いてしまう問題を直しました",
     ]),
@@ -2618,9 +2621,11 @@ class App(_Base):
                         "sel": g["SEL_BG"], "hover": g["HOVER_BLUE"]}
 
     def _color_picker(self, parent, hexcolor, apply_fn):
-        """カラーピッカー: 色の面 (彩度×明度) ＋虹色バー (色相) ＋
-        16進・RGB の数字入力。変更はデバウンスで apply_fn(hex) へ。"""
+        """カラーピッカー (色相環): 丸い色の輪 (角度=色相・中心からの
+        距離=彩度) ＋右の明るさバー＋16進・RGB の数字入力。
+        変更はデバウンスで apply_fn(hex) へ。"""
         import colorsys
+        import math
         import tkinter as tk
         from PIL import Image, ImageTk
         try:
@@ -2630,24 +2635,24 @@ class App(_Base):
             _rgb = [0.0, 0.75, 0.9]
         st = {"hsv": list(colorsys.rgb_to_hsv(*_rgb)),
               "job": None, "rjob": None, "busy": False}
-        W, H, HH = 216, 144, 16
+        D, R, BW = 216, 98, 30
+        C = D // 2
         wrap = ctk.CTkFrame(parent, fg_color=PANEL2)
         wrap.pack(anchor="w", padx=10, pady=(0, 2))
         top = ctk.CTkFrame(wrap, fg_color=PANEL2)
         top.pack(anchor="w")
-        sv = tk.Canvas(top, width=W, height=H, highlightthickness=1,
-                       highlightbackground=BTN_BORDER, bg="#000000",
-                       cursor="crosshair")
-        sv.pack(side="left")
-        prev = ctk.CTkFrame(top, width=40, height=H + HH + 8,
+        wheel = tk.Canvas(top, width=D, height=D, highlightthickness=0,
+                          bg=PANEL2, cursor="crosshair")
+        wheel.pack(side="left")
+        bar = tk.Canvas(top, width=BW, height=D, highlightthickness=1,
+                        highlightbackground=BTN_BORDER, bg="#000000",
+                        cursor="crosshair")
+        bar.pack(side="left", padx=(8, 0))
+        prev = ctk.CTkFrame(top, width=40, height=D,
                             corner_radius=0, fg_color=hexcolor,
                             border_color=BTN_BORDER, border_width=1)
         prev.pack(side="left", padx=(8, 0))
         prev.pack_propagate(False)
-        hue = tk.Canvas(wrap, width=W, height=HH, highlightthickness=1,
-                        highlightbackground=BTN_BORDER, bg="#FF0000",
-                        cursor="crosshair")
-        hue.pack(anchor="w", pady=(6, 0))
         erow = ctk.CTkFrame(wrap, fg_color=PANEL2)
         erow.pack(anchor="w", pady=(6, 0))
         hexent = ctk.CTkEntry(erow, width=92, fg_color=ENTRY_BG,
@@ -2664,38 +2669,49 @@ class App(_Base):
             _e.pack(side="left")
             rents[k] = _e
 
-        def _sv_image():
-            h = st["hsv"][0]
-            img = Image.new("RGB", (W, H))
+        _bg_rgb = tuple(int(PANEL2.lstrip("#")[i:i + 2], 16)
+                        for i in (0, 2, 4))
+
+        def _wheel_image():
+            img = Image.new("RGB", (D, D), _bg_rgb)
             px = img.load()
-            for y in range(H):
-                v = 1.0 - y / (H - 1)
-                for x in range(W):
-                    r, g, b = colorsys.hsv_to_rgb(h, x / (W - 1), v)
+            for y in range(D):
+                dy = y - C
+                for x in range(D):
+                    dx = x - C
+                    d = math.hypot(dx, dy)
+                    if d <= R:
+                        hh = (math.degrees(math.atan2(dy, dx))
+                              % 360.0) / 360.0
+                        r, g, b = colorsys.hsv_to_rgb(
+                            hh, min(1.0, d / R), 1.0)
+                        px[x, y] = (int(r * 255), int(g * 255),
+                                    int(b * 255))
+            return ImageTk.PhotoImage(img)
+
+        def _bar_image():
+            h, s, _v = st["hsv"]
+            img = Image.new("RGB", (BW, D))
+            px = img.load()
+            for y in range(D):
+                r, g, b = colorsys.hsv_to_rgb(
+                    h, s, 1.0 - y / (D - 1))
+                for x in range(BW):
                     px[x, y] = (int(r * 255), int(g * 255),
                                 int(b * 255))
             return ImageTk.PhotoImage(img)
 
-        def _hue_image():
-            img = Image.new("RGB", (W, HH))
-            px = img.load()
-            for x in range(W):
-                r, g, b = colorsys.hsv_to_rgb(x / (W - 1), 1.0, 1.0)
-                for y in range(HH):
-                    px[x, y] = (int(r * 255), int(g * 255),
-                                int(b * 255))
-            return ImageTk.PhotoImage(img)
-
-        st["svimg"] = _sv_image()
-        st["hueimg"] = _hue_image()
-        svimg_id = sv.create_image(0, 0, anchor="nw", image=st["svimg"])
-        hue.create_image(0, 0, anchor="nw", image=st["hueimg"])
-        svmark_o = sv.create_oval(0, 0, 20, 20,
-                                  outline="#333333", width=1)
-        svmark = sv.create_oval(2, 2, 18, 18, outline="#FFFFFF",
-                                width=2, fill=hexcolor)
-        huemark = hue.create_oval(0, 1, 14, 15, outline="#FFFFFF",
+        st["wimg"] = _wheel_image()
+        st["bimg"] = _bar_image()
+        wheel.create_image(0, 0, anchor="nw", image=st["wimg"])
+        barimg_id = bar.create_image(0, 0, anchor="nw",
+                                     image=st["bimg"])
+        wmark_o = wheel.create_oval(0, 0, 18, 18, outline="#FFFFFF",
+                                    width=2)
+        wmark = wheel.create_oval(2, 2, 16, 16, outline="#111111",
                                   width=2, fill=hexcolor)
+        bmark = bar.create_oval(0, 0, 14, 14, outline="#FFFFFF",
+                                width=2, fill=hexcolor)
 
         def _hex():
             r, g, b = colorsys.hsv_to_rgb(*st["hsv"])
@@ -2705,12 +2721,14 @@ class App(_Base):
 
         def _markers():
             _h, _s, _v = st["hsv"]
-            _x, _y = _s * (W - 1), (1 - _v) * (H - 1)
-            sv.coords(svmark_o, _x - 10, _y - 10,
-                      _x + 10, _y + 10)
-            sv.coords(svmark, _x - 8, _y - 8, _x + 8, _y + 8)
-            _hx = _h * (W - 1)
-            hue.coords(huemark, _hx - 7, 1, _hx + 7, HH - 1)
+            _ang = math.radians(_h * 360.0)
+            _x = C + math.cos(_ang) * _s * R
+            _y = C + math.sin(_ang) * _s * R
+            wheel.coords(wmark_o, _x - 9, _y - 9, _x + 9, _y + 9)
+            wheel.coords(wmark, _x - 7, _y - 7, _x + 7, _y + 7)
+            _by = (1.0 - _v) * (D - 1)
+            bar.coords(bmark, BW / 2 - 7, _by - 7,
+                       BW / 2 + 7, _by + 7)
 
         def _sync_entries():
             hx = _hex()
@@ -2725,14 +2743,8 @@ class App(_Base):
                     rents[k].insert(0, str(val))
                 prev.configure(fg_color=hx)
                 try:
-                    sv.itemconfig(svmark, fill=hx)
-                    _hr, _hg, _hb = colorsys.hsv_to_rgb(
-                        st["hsv"][0], 1.0, 1.0)
-                    hue.itemconfig(
-                        huemark,
-                        fill="#%02X%02X%02X" % (int(_hr * 255),
-                                                int(_hg * 255),
-                                                int(_hb * 255)))
+                    wheel.itemconfig(wmark, fill=hx)
+                    bar.itemconfig(bmark, fill=hx)
                 except Exception:
                     pass
             finally:
@@ -2750,10 +2762,10 @@ class App(_Base):
                     pass
             st["job"] = wrap.after(400, _fire)
 
-        def _regen_sv():
+        def _regen_bar():
             st["rjob"] = None
-            st["svimg"] = _sv_image()
-            sv.itemconfig(svimg_id, image=st["svimg"])
+            st["bimg"] = _bar_image()
+            bar.itemconfig(barimg_id, image=st["bimg"])
 
         def _changed(regen=False):
             _markers()
@@ -2765,25 +2777,28 @@ class App(_Base):
                         wrap.after_cancel(st["rjob"])
                     except Exception:
                         pass
-                st["rjob"] = wrap.after(120, _regen_sv)
+                st["rjob"] = wrap.after(120, _regen_bar)
 
-        def _sv_press(e):
-            st["hsv"][1] = min(1.0, max(0.0, e.x / (W - 1)))
-            st["hsv"][2] = min(1.0, max(0.0, 1.0 - e.y / (H - 1)))
-            _changed()
-            return "break"
-
-        def _hue_press(e):
-            st["hsv"][0] = min(1.0, max(0.0, e.x / (W - 1)))
+        def _wheel_press(e):
+            dx, dy = e.x - C, e.y - C
+            d = math.hypot(dx, dy)
+            st["hsv"][0] = (math.degrees(math.atan2(dy, dx))
+                            % 360.0) / 360.0
+            st["hsv"][1] = min(1.0, d / R)
             _changed(regen=True)
             return "break"
 
-        sv._no_drag = True
-        hue._no_drag = True
-        sv.bind("<Button-1>", _sv_press)
-        sv.bind("<B1-Motion>", _sv_press)
-        hue.bind("<Button-1>", _hue_press)
-        hue.bind("<B1-Motion>", _hue_press)
+        def _bar_press(e):
+            st["hsv"][2] = min(1.0, max(0.0, 1.0 - e.y / (D - 1)))
+            _changed()
+            return "break"
+
+        wheel._no_drag = True
+        bar._no_drag = True
+        wheel.bind("<Button-1>", _wheel_press)
+        wheel.bind("<B1-Motion>", _wheel_press)
+        bar.bind("<Button-1>", _bar_press)
+        bar.bind("<B1-Motion>", _bar_press)
 
         def _commit_hex(*_a):
             if st["busy"]:
