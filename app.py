@@ -45,7 +45,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.2"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -213,6 +213,47 @@ if THEME == "mod":
     STATUS_RED = "#FF5252"
     SEL_BG = "#0D3A47"
 
+# v2.6.0: 見た目カスタマイズ (設定で変更可)。ACCENT_TEXT は水色など
+# 明るいボタン色に対する黒系の文字色。既定値は MOD テーマの色。
+ACCENT_TEXT = "#04222B"
+UI_BG_DEFAULT = BG
+UI_ACCENT_DEFAULT = ACCENT
+UI_BG_PRESETS = [
+    ("黒紺", "#0A0D12"), ("グレー", "#17181A"), ("紺", "#0D1530"),
+    ("紫", "#170F26"), ("緑", "#0C1A10"), ("茶", "#1D130C"),
+]
+UI_ACCENT_PRESETS = [
+    ("水色", "#00BFE6"), ("青", "#4A7FB5"), ("緑", "#43E97B"),
+    ("黄", "#FFD94A"), ("オレンジ", "#FFB86B"), ("ピンク", "#FF7BAC"),
+    ("紫", "#B18CFF"),
+]
+
+
+def _lum_text(hexcolor):
+    """背景色に対して読みやすい文字色 (明るければ黒系、暗ければ白)。"""
+    try:
+        h = hexcolor.lstrip("#")
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return "#04222B" if (0.299 * r + 0.587 * g + 0.114 * b) > 130 \
+            else "#FFFFFF"
+    except Exception:
+        return "#04222B"
+
+
+def _mix(hexcolor, target, ratio):
+    """2色を ratio で混ぜた色を返す。"""
+    try:
+        h = hexcolor.lstrip("#")
+        t = target.lstrip("#")
+        out = ""
+        for i in (0, 2, 4):
+            c = int(h[i:i + 2], 16)
+            tc = int(t[i:i + 2], 16)
+            out += f"{round(c + (tc - c) * ratio):02X}"
+        return "#" + out
+    except Exception:
+        return hexcolor
+
 # 2026-11-22 (v1.3.0): ピアノ化・ギター化・楽譜化モードは Suzu の
 # 指示で廃止した。
 # 2026-11-22 (v1.4.0): Suzu の指示で「モデル学習」モードを追加。
@@ -354,6 +395,19 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.6.2", [
+        "設定「見た目」のボタンの色を、カラーピッカーで選べるようにしました",
+        "背景カラーの設定をなくしました",
+    ]),
+    ("2.6.1", [
+        "設定「見た目」の背景カラーとボタンの色を、RGBスライダーで自由に選べるようにしました",
+    ]),
+    ("2.6.0", [
+        "変換中にツールを閉じようとすると、確認のウィンドウを出すようにしました",
+        "設定に「見た目」を追加しました（ツールの透明度・背景カラー・ボタンの色を変更できます）",
+        "水色のボタンの文字を黒に統一しました",
+        "「学習モデル」の横のボタンを「参照」に変えました",
+    ]),
     ("2.5.0", [
         "音声分離に「高品質（Roformer）」モードを追加しました（分離エンジンの切替。部品は設定の「追加セットアップ」から入れられます）",
         "高品質は伴奏の漏れが少なくきれいに分けられますが、1曲に数分かかります",
@@ -848,6 +902,15 @@ class App(_Base):
             self.settings.get("always_on_top", False))
         self.report_auto = bool(
             self.settings.get("report_auto", False))
+        # 見た目カスタマイズ (v2.6.0): 透明度・背景色・ボタン色
+        try:
+            self.ui_alpha = float(self.settings.get("ui_alpha", 0.88))
+        except Exception:
+            self.ui_alpha = 0.88
+        self.ui_alpha = max(0.5, min(1.0, self.ui_alpha))
+        self.ui_bg = str(self.settings.get("ui_bg", "") or "")
+        self.ui_accent = str(self.settings.get("ui_accent", "") or "")
+        self._ui_apply_globals()
         self._last_error = None
         self.rt_presets = []
         for _ent in self.settings.get("rt_presets", []) or []:
@@ -951,7 +1014,7 @@ class App(_Base):
         # through the panels, like a real mod-menu overlay.
         if THEME == "mod":
             try:
-                self.attributes("-alpha", 0.88)
+                self.attributes("-alpha", self.ui_alpha)
             except Exception:
                 pass
             try:
@@ -1191,7 +1254,7 @@ class App(_Base):
             self.start_btn = ctk.CTkButton(
                 abar, text="変換スタート", width=230, height=42 if _MOD else 56,
                 fg_color=ACCENT, hover_color=HOVER_BLUE, corner_radius=_RAD_CARD,
-                text_color="#FFFFFF",
+                text_color=ACCENT_TEXT,
                 font=ctk.CTkFont(size=20, weight="bold"), command=self._start)
             self.start_btn.pack(side="right", padx=(8, 16), pady=12)
             self.fonts.append((self.start_btn, 20, "bold"))
@@ -1363,7 +1426,7 @@ class App(_Base):
         self._label(dtext, "ここにドラッグ＆ドロップでもOK（MP3 / WAV / MP4 など）",
                     12, "normal", SUB).pack(anchor="w")
         pick = ctk.CTkButton(drop, text="ファイルを選ぶ", height=46, width=200,
-                             fg_color=BLUE, text_color="#FFFFFF",
+                             fg_color=BLUE, text_color=ACCENT_TEXT,
                              hover_color=HOVER_BLUE, corner_radius=16,
                              font=ctk.CTkFont(size=16, weight="bold"),
                              command=self._pick_file)
@@ -1576,7 +1639,7 @@ class App(_Base):
         self.rvc_menu.pack(side="left")
         self.fonts.append((self.rvc_menu, 14, "bold"))
         self.rvc_open_btn = ctk.CTkButton(
-            self.rvc_row2, text="フォルダを開く", width=104, height=38,
+            self.rvc_row2, text="参照", width=104, height=38,
             corner_radius=19, fg_color=BTN_BG, hover_color=BORDER,
             border_color=BTN_BORDER, border_width=2,
             font=ctk.CTkFont(size=12, weight="bold"),
@@ -1723,7 +1786,7 @@ class App(_Base):
         self.vc_btn_row = vcbtn_row
         self.vc_preview_btn = ctk.CTkButton(
             vcbtn_row, text="▶ 冒頭30秒だけ試す", width=210,
-            height=42, fg_color=BLUE, text_color="#FFFFFF",
+            height=42, fg_color=BLUE, text_color=ACCENT_TEXT,
             hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._vc_preview)
@@ -1764,7 +1827,7 @@ class App(_Base):
         tts_btn_row.pack(anchor="w")
         self.tts_btn = ctk.CTkButton(
             tts_btn_row, text="▶ 読み上げる", width=210,
-            height=42, fg_color=BLUE, text_color="#FFFFFF",
+            height=42, fg_color=BLUE, text_color=ACCENT_TEXT,
             hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._start_tts)
@@ -1792,7 +1855,7 @@ class App(_Base):
         prow.pack(fill="x", padx=14, pady=(8, 12))
         self.preview_btn = ctk.CTkButton(
             prow, text="▶ 試聴", width=110, height=44, fg_color=BLUE,
-            text_color="#FFFFFF", hover_color=HOVER_BLUE, corner_radius=20,
+            text_color=ACCENT_TEXT, hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._preview)
         self.preview_btn.pack(side="left", padx=(0, 4))
         self.stop_btn = ctk.CTkButton(
@@ -1844,7 +1907,7 @@ class App(_Base):
         mrow.pack(fill="x", padx=14, pady=(8, 12))
         self.mix_play_btn = ctk.CTkButton(
             mrow, text="▶ ミックスを聴く", width=160, height=44, fg_color=BLUE,
-            text_color="#FFFFFF", hover_color=HOVER_BLUE, corner_radius=20,
+            text_color=ACCENT_TEXT, hover_color=HOVER_BLUE, corner_radius=20,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._mix_preview)
         self.mix_play_btn.pack(side="left", padx=(0, 6))
         self.mix_save_btn = ctk.CTkButton(
@@ -2316,7 +2379,7 @@ class App(_Base):
         self.start_btn = ctk.CTkButton(
             srow, text="変換スタート", height=28, corner_radius=0,
             fg_color=ACCENT, hover_color=HOVER_BLUE,
-            text_color="#FFFFFF",
+            text_color=ACCENT_TEXT,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._start)
         self.start_btn.pack(side="left", fill="x", expand=True)
@@ -2535,6 +2598,331 @@ class App(_Base):
             except Exception:
                 pass
 
+    # ---------- 見た目 (v2.6.0) ----------
+    def _ui_apply_globals(self):
+        """見た目の設定をモジュール色定数へ反映する。
+        すでに作られた部品は _ui_repaint で塗り替える。"""
+        g = globals()
+        if getattr(self, "ui_accent", ""):
+            g["ACCENT"] = self.ui_accent
+            g["BLUE"] = self.ui_accent
+            g["HOVER_BLUE"] = _mix(self.ui_accent, "#FFFFFF", 0.35)
+            g["SEL_BG"] = _mix(self.ui_accent, "#000000", 0.62)
+            g["ACCENT_TEXT"] = _lum_text(self.ui_accent)
+        self._ui_cur = {"bg": g["BG"], "accent": g["ACCENT"],
+                        "sel": g["SEL_BG"], "hover": g["HOVER_BLUE"]}
+
+    def _color_picker(self, parent, hexcolor, apply_fn):
+        """カラーピッカー: 色の面 (彩度×明度) ＋虹色バー (色相) ＋
+        16進・RGB の数字入力。変更はデバウンスで apply_fn(hex) へ。"""
+        import colorsys
+        import tkinter as tk
+        from PIL import Image, ImageTk
+        try:
+            _h = hexcolor.lstrip("#")
+            _rgb = [int(_h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        except Exception:
+            _rgb = [0.0, 0.75, 0.9]
+        st = {"hsv": list(colorsys.rgb_to_hsv(*_rgb)),
+              "job": None, "rjob": None, "busy": False}
+        W, H, HH = 216, 144, 16
+        wrap = ctk.CTkFrame(parent, fg_color=PANEL2)
+        wrap.pack(anchor="w", padx=10, pady=(0, 2))
+        top = ctk.CTkFrame(wrap, fg_color=PANEL2)
+        top.pack(anchor="w")
+        sv = tk.Canvas(top, width=W, height=H, highlightthickness=1,
+                       highlightbackground=BTN_BORDER, bg="#000000",
+                       cursor="crosshair")
+        sv.pack(side="left")
+        prev = ctk.CTkFrame(top, width=40, height=H + HH + 8,
+                            corner_radius=0, fg_color=hexcolor,
+                            border_color=BTN_BORDER, border_width=1)
+        prev.pack(side="left", padx=(8, 0))
+        prev.pack_propagate(False)
+        hue = tk.Canvas(wrap, width=W, height=HH, highlightthickness=1,
+                        highlightbackground=BTN_BORDER, bg="#FF0000",
+                        cursor="crosshair")
+        hue.pack(anchor="w", pady=(6, 0))
+        erow = ctk.CTkFrame(wrap, fg_color=PANEL2)
+        erow.pack(anchor="w", pady=(6, 0))
+        hexent = ctk.CTkEntry(erow, width=92, fg_color=ENTRY_BG,
+                              border_color=BTN_BORDER, text_color=TEXT)
+        self.fonts.append((hexent, 11, "normal"))
+        hexent.pack(side="left")
+        rents = {}
+        for k, lab in (("r", "R"), ("g", "G"), ("b", "B")):
+            self._label(erow, lab, 11, "bold", SUB).pack(
+                side="left", padx=(8, 2))
+            _e = ctk.CTkEntry(erow, width=46, fg_color=ENTRY_BG,
+                              border_color=BTN_BORDER, text_color=TEXT)
+            self.fonts.append((_e, 11, "normal"))
+            _e.pack(side="left")
+            rents[k] = _e
+
+        def _sv_image():
+            h = st["hsv"][0]
+            img = Image.new("RGB", (W, H))
+            px = img.load()
+            for y in range(H):
+                v = 1.0 - y / (H - 1)
+                for x in range(W):
+                    r, g, b = colorsys.hsv_to_rgb(h, x / (W - 1), v)
+                    px[x, y] = (int(r * 255), int(g * 255),
+                                int(b * 255))
+            return ImageTk.PhotoImage(img)
+
+        def _hue_image():
+            img = Image.new("RGB", (W, HH))
+            px = img.load()
+            for x in range(W):
+                r, g, b = colorsys.hsv_to_rgb(x / (W - 1), 1.0, 1.0)
+                for y in range(HH):
+                    px[x, y] = (int(r * 255), int(g * 255),
+                                int(b * 255))
+            return ImageTk.PhotoImage(img)
+
+        st["svimg"] = _sv_image()
+        st["hueimg"] = _hue_image()
+        svimg_id = sv.create_image(0, 0, anchor="nw", image=st["svimg"])
+        hue.create_image(0, 0, anchor="nw", image=st["hueimg"])
+        svmark = sv.create_oval(0, 0, 12, 12, outline="#FFFFFF",
+                                width=2)
+        huemark = hue.create_line(0, 0, 0, HH, fill="#FFFFFF",
+                                  width=2)
+
+        def _hex():
+            r, g, b = colorsys.hsv_to_rgb(*st["hsv"])
+            return "#%02X%02X%02X" % (int(round(r * 255)),
+                                      int(round(g * 255)),
+                                      int(round(b * 255)))
+
+        def _markers():
+            _h, _s, _v = st["hsv"]
+            _x, _y = _s * (W - 1), (1 - _v) * (H - 1)
+            sv.coords(svmark, _x - 6, _y - 6, _x + 6, _y + 6)
+            hue.coords(huemark, _h * (W - 1), 0, _h * (W - 1), HH)
+
+        def _sync_entries():
+            hx = _hex()
+            st["busy"] = True
+            try:
+                hexent.delete(0, "end")
+                hexent.insert(0, hx)
+                for k, val in (("r", int(hx[1:3], 16)),
+                               ("g", int(hx[3:5], 16)),
+                               ("b", int(hx[5:7], 16))):
+                    rents[k].delete(0, "end")
+                    rents[k].insert(0, str(val))
+                prev.configure(fg_color=hx)
+            finally:
+                st["busy"] = False
+
+        def _fire():
+            st["job"] = None
+            apply_fn(_hex())
+
+        def _schedule():
+            if st["job"] is not None:
+                try:
+                    wrap.after_cancel(st["job"])
+                except Exception:
+                    pass
+            st["job"] = wrap.after(400, _fire)
+
+        def _regen_sv():
+            st["rjob"] = None
+            st["svimg"] = _sv_image()
+            sv.itemconfig(svimg_id, image=st["svimg"])
+
+        def _changed(regen=False):
+            _markers()
+            _sync_entries()
+            _schedule()
+            if regen:
+                if st["rjob"] is not None:
+                    try:
+                        wrap.after_cancel(st["rjob"])
+                    except Exception:
+                        pass
+                st["rjob"] = wrap.after(120, _regen_sv)
+
+        def _sv_press(e):
+            st["hsv"][1] = min(1.0, max(0.0, e.x / (W - 1)))
+            st["hsv"][2] = min(1.0, max(0.0, 1.0 - e.y / (H - 1)))
+            _changed()
+
+        def _hue_press(e):
+            st["hsv"][0] = min(1.0, max(0.0, e.x / (W - 1)))
+            _changed(regen=True)
+
+        sv.bind("<Button-1>", _sv_press)
+        sv.bind("<B1-Motion>", _sv_press)
+        hue.bind("<Button-1>", _hue_press)
+        hue.bind("<B1-Motion>", _hue_press)
+
+        def _commit_hex(*_a):
+            if st["busy"]:
+                return
+            t = hexent.get().strip()
+            try:
+                if t.startswith("#"):
+                    t = t[1:]
+                if len(t) != 6:
+                    raise ValueError
+                _rgb2 = [int(t[i:i + 2], 16) / 255.0
+                         for i in (0, 2, 4)]
+                st["hsv"] = list(colorsys.rgb_to_hsv(*_rgb2))
+                _changed(regen=True)
+            except Exception:
+                _sync_entries()
+
+        def _commit_rgb(*_a):
+            if st["busy"]:
+                return
+            try:
+                _vals = []
+                for k in ("r", "g", "b"):
+                    _vals.append(min(255, max(
+                        0, int(float(rents[k].get())))) / 255.0)
+                st["hsv"] = list(colorsys.rgb_to_hsv(*_vals))
+                _changed(regen=True)
+            except Exception:
+                _sync_entries()
+
+        hexent.bind("<Return>", _commit_hex)
+        hexent.bind("<FocusOut>", _commit_hex)
+        for _e2 in rents.values():
+            _e2.bind("<Return>", _commit_rgb)
+            _e2.bind("<FocusOut>", _commit_rgb)
+
+        def _set_hex(hx):
+            _h2 = hx.lstrip("#")
+            _rgb3 = [int(_h2[i:i + 2], 16) / 255.0 for i in (0, 2, 4)]
+            st["hsv"] = list(colorsys.rgb_to_hsv(*_rgb3))
+            _changed(regen=True)
+
+        self._picker = {"set_hex": _set_hex, "hex": _hex}
+        _markers()
+        _sync_entries()
+
+    def _apply_ui_accent_rgb(self, hexcolor):
+        self._set_ui_accent(hexcolor)
+
+    def _set_ui_alpha(self, v):
+        """透明度スライダー (60〜100%)。その場で反映する。"""
+        try:
+            pct = float(v)
+        except Exception:
+            return
+        self.ui_alpha = max(0.5, min(1.0, pct / 100.0))
+        self.settings["ui_alpha"] = self.ui_alpha
+        try:
+            save_settings(self.settings)
+        except Exception:
+            pass
+        try:
+            self.attributes("-alpha", self.ui_alpha)
+        except Exception:
+            pass
+        try:
+            self.ui_alpha_label.configure(
+                text=f"{int(round(self.ui_alpha * 100))}%")
+        except Exception:
+            pass
+
+    def _set_ui_bg(self, hexcolor):
+        self.ui_bg = hexcolor
+        self.settings["ui_bg"] = hexcolor
+        try:
+            save_settings(self.settings)
+        except Exception:
+            pass
+        self._ui_repaint()
+
+    def _set_ui_accent(self, hexcolor):
+        self.ui_accent = hexcolor
+        self.settings["ui_accent"] = hexcolor
+        try:
+            save_settings(self.settings)
+        except Exception:
+            pass
+        self._ui_repaint()
+
+    def _ui_repaint(self):
+        """色の変更を、開いている画面の部品へ反映する。"""
+        old = dict(getattr(self, "_ui_cur", {}) or {})
+        self._ui_apply_globals()
+        new = self._ui_cur
+        mapping = {}
+        for k in ("bg", "accent", "sel", "hover"):
+            if old.get(k) and old[k] != new[k]:
+                mapping[old[k].upper()] = new[k]
+        try:
+            self.configure(fg_color=new["bg"])
+        except Exception:
+            pass
+        skip = set()
+        for d in (getattr(self, "ui_bg_chips", {}),
+                  getattr(self, "ui_accent_chips", {})):
+            for b in d.values():
+                skip.add(str(b))
+
+        def walk(w):
+            if str(w) in skip:
+                return
+            for attr in ("fg_color", "hover_color", "progress_color",
+                         "button_color", "button_hover_color",
+                         "border_color",
+                         "scrollbar_button_hover_color"):
+                try:
+                    cur = w.cget(attr)
+                except Exception:
+                    continue
+                if isinstance(cur, str) and cur.upper() in mapping:
+                    try:
+                        w.configure(**{attr: mapping[cur.upper()]})
+                    except Exception:
+                        pass
+            try:
+                import customtkinter as _c2
+                if isinstance(w, _c2.CTkButton):
+                    fg = w.cget("fg_color")
+                    if isinstance(fg, str) and \
+                            fg.upper() == new["accent"].upper():
+                        w.configure(text_color=ACCENT_TEXT)
+            except Exception:
+                pass
+            try:
+                kids = w.winfo_children()
+            except Exception:
+                kids = []
+            for k in kids:
+                walk(k)
+
+        walk(self)
+        self._paint_ui_chips()
+
+    def _paint_ui_chips(self):
+        cur_bg = (getattr(self, "ui_bg", "") or UI_BG_DEFAULT).upper()
+        cur_ac = (getattr(self, "ui_accent", "") or
+                  UI_ACCENT_DEFAULT).upper()
+        for hexv, b in getattr(self, "ui_bg_chips", {}).items():
+            on = hexv.upper() == cur_bg
+            try:
+                b.configure(
+                    border_color=(ACCENT if on else BTN_BORDER),
+                    border_width=(2 if on else 1))
+            except Exception:
+                pass
+        for hexv, b in getattr(self, "ui_accent_chips", {}).items():
+            on = hexv.upper() == cur_ac
+            try:
+                b.configure(
+                    border_color=(ACCENT if on else BTN_BORDER),
+                    border_width=(2 if on else 1))
+            except Exception:
+                pass
+
     def _set_report_auto(self, on):
         """エラーレポート自動送信の切替 (設定ビュー)。"""
         self.report_auto = bool(on)
@@ -2698,7 +3086,8 @@ class App(_Base):
             threading.Thread(target=work, daemon=True).start()
 
         rep_btn = ctk.CTkButton(brow, text="レポートを送る",
-                                fg_color=ACCENT, width=130,
+                                fg_color=ACCENT, text_color=ACCENT_TEXT,
+                                width=130,
                                 corner_radius=0,
                                 command=_send)
         rep_btn.pack(side="left")
@@ -2765,6 +3154,7 @@ class App(_Base):
         brow = ctk.CTkFrame(dlg, fg_color=BG)
         brow.pack(fill="x", padx=18, pady=(2, 14))
         cb = ctk.CTkButton(brow, text="閉じる", fg_color=ACCENT,
+                           text_color=ACCENT_TEXT,
                            width=110, command=dlg.destroy)
         cb.pack(side="left")
         self.fonts.append((cb, 12, "bold"))
@@ -2879,6 +3269,31 @@ class App(_Base):
             self.attributes("-topmost", self.always_on_top)
         except Exception:
             pass
+        hair()
+        head("見た目")
+        self._label(P, "ツールの透明度", 11, "normal", SUB).pack(
+            anchor="w", padx=10, pady=(0, 3))
+        arow = ctk.CTkFrame(P, fg_color=PANEL2)
+        arow.pack(anchor="w", padx=10, pady=(0, 2))
+        self.ui_alpha_slider = ctk.CTkSlider(
+            arow, from_=60, to=100, number_of_steps=40, width=220,
+            progress_color=ACCENT, button_color=ACCENT,
+            button_hover_color=HOVER_BLUE,
+            command=self._set_ui_alpha)
+        self.ui_alpha_slider.set(int(round(self.ui_alpha * 100)))
+        self.ui_alpha_slider.pack(side="left")
+        self.ui_alpha_label = self._label(
+            arow, f"{int(round(self.ui_alpha * 100))}%", 11, "bold",
+            ACCENT)
+        self.ui_alpha_label.pack(side="left", padx=(8, 0))
+        self._label(P, "ボタンの色", 11, "normal", SUB).pack(
+            anchor="w", padx=10, pady=(4, 3))
+        self._color_picker(P, self.ui_accent or UI_ACCENT_DEFAULT,
+                           self._apply_ui_accent_rgb)
+        self._label(
+            P, "色は開いている画面にも反映されます。",
+            11, "normal", SUB, wraplength=430).pack(
+            anchor="w", padx=10, pady=(2, 3))
         hair()
         head("エラーレポート・改善要望")
         self._label(
@@ -3621,7 +4036,8 @@ class App(_Base):
                 return
             if self.rt_bypass:
                 self.rt_bypass_btn.configure(
-                    text="変換に戻す", fg_color=ACCENT)
+                    text="変換に戻す", fg_color=ACCENT,
+                    text_color=ACCENT_TEXT)
             else:
                 self.rt_bypass_btn.configure(
                     text="素の声に切替（変換しない）", fg_color=BTN_BG)
@@ -3695,7 +4111,8 @@ class App(_Base):
         if THEME == "mod":
             dlg.overrideredirect(True)
             try:
-                dlg.attributes("-alpha", 0.88)
+                dlg.attributes("-alpha",
+                                 getattr(self, "ui_alpha", 0.88))
             except Exception:
                 pass
             strip = ctk.CTkFrame(dlg, fg_color=PANEL,
@@ -5403,7 +5820,7 @@ class App(_Base):
 
     def _chip(self, btn, selected):
         if selected:
-            btn.configure(fg_color=ACCENT, text_color="#FFFFFF", border_color=ACCENT)
+            btn.configure(fg_color=ACCENT, text_color=ACCENT_TEXT, border_color=ACCENT)
         else:
             btn.configure(fg_color=BTN_BG, text_color=TEXT, border_color=BTN_BORDER)
 
@@ -6480,6 +6897,17 @@ class App(_Base):
             self.status_label.configure(text="声を試聴中")
 
     def _on_close(self):
+        busy = []
+        if getattr(self, "rt_proc", None):
+            busy.append("リアルタイム変換")
+        if getattr(self, "proc", None):
+            busy.append("分離・歌わせる・学習の処理")
+        if getattr(self, "rec_proc", None):
+            busy.append("録音")
+        if busy and not getattr(self, "_close_ok", False):
+            self._confirm_close("と".join(busy))
+            return
+        self._close_ok = False
         if self.rt_proc:
             try:
                 self.rt_proc.terminate()
@@ -6487,6 +6915,60 @@ class App(_Base):
                 pass
         self._stop_sound()
         self.destroy()
+
+    def _confirm_close(self, what):
+        """変換・処理・録音の最中に閉じようとしたときの確認 (MOD 風)。"""
+        dlg = getattr(self, "_close_dlg", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.lift()
+                    dlg.focus_force()
+                    return
+            except Exception:
+                pass
+            self._close_dlg = None
+        dlg = ctk.CTkToplevel(self)
+        self._close_dlg = dlg
+        dlg.title("VOXFORGE")
+        dlg.configure(fg_color=BG)
+        dlg.transient(self)
+        self._mod_dialog_shell(dlg, "確認")
+        self._label(dlg, f"今、{what}中です。", 13, "bold").pack(
+            anchor="w", padx=18, pady=(14, 2))
+        self._label(dlg, "ツールを閉じてもいいですか？\n"
+                         "（今の処理は中断されます）",
+                    12, "normal", SUB, wraplength=400).pack(
+            anchor="w", padx=18, pady=(0, 8))
+        brow = ctk.CTkFrame(dlg, fg_color=BG)
+        brow.pack(fill="x", padx=18, pady=(2, 14))
+
+        def _yes():
+            self._close_ok = True
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            self._on_close()
+
+        yb = ctk.CTkButton(brow, text="閉じる", fg_color=ACCENT,
+                           text_color=ACCENT_TEXT, width=110,
+                           corner_radius=0, command=_yes)
+        yb.pack(side="left")
+        self.fonts.append((yb, 12, "bold"))
+        nb = ctk.CTkButton(brow, text="やめる", fg_color=PANEL,
+                           width=110, corner_radius=0,
+                           border_color=BTN_BORDER, border_width=1,
+                           command=dlg.destroy)
+        nb.pack(side="left", padx=(10, 0))
+        self.fonts.append((nb, 12, "bold"))
+        dlg.geometry("440x200")
+        dlg.lift()
+        dlg.focus_force()
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
 
     # ---------- 追加セットアップ ----------
     def _open_setup(self):
@@ -6623,7 +7105,7 @@ class App(_Base):
                             12, "normal", SUB).pack(side="left")
                 btn = ctk.CTkButton(
                     brow, text="インストール", width=250, height=36,
-                    corner_radius=18, fg_color=BLUE, text_color="#FFFFFF",
+                    corner_radius=18, fg_color=BLUE, text_color=ACCENT_TEXT,
                     hover_color=HOVER_BLUE,
                     font=ctk.CTkFont(size=14, weight="bold"),
                     command=lambda g=group: self._start_setup_group(g))
@@ -6693,7 +7175,7 @@ class App(_Base):
                         ui["btn"].configure(
                             text="失敗した工程だけやり直す",
                             state="normal",
-                            fg_color=BLUE, text_color="#FFFFFF")
+                            fg_color=BLUE, text_color=ACCENT_TEXT)
                     ui["fail"].configure(
                         text=("前回失敗した工程: " + "、".join(
                             SETUP_STEP_LABELS.get(s, s)
@@ -6707,7 +7189,7 @@ class App(_Base):
                     else:
                         ui["btn"].configure(
                             text="インストール", state="normal",
-                            fg_color=BLUE, text_color="#FFFFFF")
+                            fg_color=BLUE, text_color=ACCENT_TEXT)
                     ui["fail"].configure(
                         text=("前回失敗した工程: " + "、".join(
                             SETUP_STEP_LABELS.get(s, s)
@@ -7005,7 +7487,7 @@ class App(_Base):
         ctk.CTkButton(
             brow, text="閉じる", width=100, height=28, corner_radius=0,
             fg_color=ACCENT, hover_color=HOVER_BLUE,
-            text_color="#FFFFFF",
+            text_color=ACCENT_TEXT,
             command=dlg.destroy).pack(side="right")
         dlg.lift()
         dlg.focus_force()
@@ -7380,7 +7862,7 @@ class App(_Base):
         btnrow.pack(fill="x", padx=18, pady=(12, 16))
         startb = ctk.CTkButton(
             btnrow, text="聴き比べスタート", width=190, height=42,
-            fg_color=BLUE, text_color="#FFFFFF", hover_color=HOVER_BLUE,
+            fg_color=BLUE, text_color=ACCENT_TEXT, hover_color=HOVER_BLUE,
             corner_radius=20, font=ctk.CTkFont(size=15, weight="bold"),
             command=lambda: self._start_compare(dlg, choices, vars_))
         startb.pack(side="left")
@@ -7464,7 +7946,7 @@ class App(_Base):
             self.compare_rows.append(row)
             b = ctk.CTkButton(
                 row, text="▶", width=52, height=32, corner_radius=16,
-                fg_color=BLUE, text_color="#FFFFFF",
+                fg_color=BLUE, text_color=ACCENT_TEXT,
                 hover_color=HOVER_BLUE,
                 font=ctk.CTkFont(size=13, weight="bold"),
                 command=lambda pp=p: self._play(pp, loop=False))
@@ -7649,7 +8131,7 @@ class App(_Base):
             return
         try:
             dlg.overrideredirect(True)
-            dlg.attributes("-alpha", 0.88)
+            dlg.attributes("-alpha", getattr(self, "ui_alpha", 0.88))
         except Exception:
             pass
         strip = ctk.CTkFrame(dlg, fg_color=PANEL, corner_radius=0,
@@ -7750,7 +8232,8 @@ class App(_Base):
                  "path": "", "error": ""}
         if info.get("asset_url"):
             upd_btn = ctk.CTkButton(
-                brow, text="今すぐ更新", fg_color=ACCENT, width=130,
+                brow, text="今すぐ更新", fg_color=ACCENT,
+                text_color=ACCENT_TEXT, width=130,
                 corner_radius=0,
                 state="disabled" if busy else "normal")
             upd_btn.pack(side="left")
@@ -7764,6 +8247,7 @@ class App(_Base):
                 text="GitHub のリリースページから入手できます。")
             page_btn = ctk.CTkButton(
                 brow, text="リリースページを開く", fg_color=ACCENT,
+                text_color=ACCENT_TEXT,
                 width=170, corner_radius=0,
                 command=lambda: webbrowser.open(
                     info.get("html_url") or
