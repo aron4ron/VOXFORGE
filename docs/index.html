@@ -49,7 +49,7 @@
   /* file header */
   .drop{display:flex; align-items:center; background:var(--panel2); padding:7px 0 5px 10px}
   .drop .tt{font-size:16px; font-weight:700}
-  .drop .ss{font-size:12px; color:var(--sub); margin-top:2px}
+  .drop .ss{font-size:11.5px; color:var(--sub); margin-top:2px; white-space:nowrap}
   .pick{margin-left:auto; width:132px; height:29px; flex:none; background:var(--accent);
         color:var(--accent-text); border:0; font-size:14px; font-weight:700; cursor:pointer; font-family:inherit}
   .filelabel{font-size:13px; font-weight:700; color:var(--sub); padding:3px 0 5px 10px}
@@ -524,6 +524,16 @@ $('#queue').onclick=()=>{
   queueN++; $('#qlabel').textContent='キュー '+queueN+'件';
   say('キューに追加しました（デモ）');
 };
+/* #separate などで初期表示の画面を指定できる（#shot- 付きは撮影用に余白を消す） */
+(function(){
+  const h=location.hash.replace('#','');
+  const shot=h.startsWith('shot-');
+  const name=shot?h.slice(5):h;
+  if(shot){ document.querySelector('.cap').style.display='none';
+            document.body.style.padding='0'; }
+  const btn=document.querySelector('.cat[data-pane="'+name+'"]');
+  if(btn) btn.click();
+})();
 /* scale to fit phone width, keep exact 600x740 proportions */
 function fit(){
   const s=Math.min(1,(innerWidth-8)/600);
