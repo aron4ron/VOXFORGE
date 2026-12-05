@@ -7,7 +7,7 @@
 歌声と伴奏の分離、RVC による歌唱変換、声モデルの学習、リアルタイムボイス変換、録音をまとめた、Windows 向けのデスクトップアプリです。
 MODメニュー風の画面から、少ないステップで操作できます。
 
-## 体験デモ
+## イメージ
 
 <p align="center">
   <a href="https://aron4ron.github.io/VOXFORGE/"><img src="images/demo.gif" width="420" alt="VOXFORGE 体験デモ"></a>
