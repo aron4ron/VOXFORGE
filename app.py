@@ -54,7 +54,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -408,6 +408,11 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.7.1", [
+        "通知や設定などのポップアップが、ツールの中心に出るようにしました",
+        "同じ曲で生成しても、前のファイルに上書きされず番号付きで保存するようにしました",
+        "リアルタイム変換と録音で、音声デバイスのチャンネル数が合わない場合に別のチャンネル数で開き直すようにしました",
+    ]),
     ("2.7.0", [
         "環境チェックを追加しました（音声機器・ライブラリ・GPU の状態を診断して、レポートにも自動で添付します）",
         "声のモデルを zip ファイルで書き出し・読み込みできるようにしました（モデルパック）",
@@ -4702,13 +4707,8 @@ class App(_Base):
         if not multiline:
             entry.bind("<Return>", lambda e: ok())
         entry.bind("<Escape>", lambda e: cancel())
-        try:
-            x = self.winfo_rootx() + (self.winfo_width() - 340) // 2
-            y = self.winfo_rooty() + 120
-            dlg.geometry(
-                f"340x{300 if multiline else 172}+{x}+{y}")
-        except Exception:
-            pass
+        dlg.geometry(f"340x{300 if multiline else 172}")
+        self._schedule_center_on_main(dlg)
         try:
             dlg.grab_set()
         except Exception:
@@ -4843,6 +4843,7 @@ class App(_Base):
         dlg.title("ボイスプリセットの管理")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
+        self._schedule_center_on_main(dlg)
         self._label(dlg, "ボイスプリセットの管理", 15, "bold").pack(
             anchor="w", padx=18, pady=(14, 4))
         self._label(
@@ -6213,6 +6214,7 @@ class App(_Base):
         dlg.title("設定")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
+        self._schedule_center_on_main(dlg)
         self._label(dlg, "⚙ 設定", 17, "bold").pack(
             anchor="w", padx=18, pady=(14, 2))
         self._label(dlg, "通知", 15, "bold").pack(
@@ -7585,6 +7587,18 @@ class App(_Base):
         dlg.title("追加セットアップ")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
+        # 中身を作る前に中心位置へ置く (既定位置で一瞬出るのを防ぐ)。
+        _setup_h = 700 if setup_available() else 185
+        try:
+            _setup_x = self.winfo_rootx() + \
+                (self.winfo_width() - 500) // 2
+            _setup_y = self.winfo_rooty() + \
+                (self.winfo_height() - _setup_h) // 2
+            dlg.geometry(
+                f"500x{_setup_h}{_setup_x:+d}{_setup_y:+d}")
+        except Exception:
+            pass
+        self._schedule_center_on_main(dlg)
         if THEME == "mod":
             dlg.overrideredirect(True)
             _ss = ctk.CTkFrame(dlg, fg_color=PANEL,
@@ -8476,6 +8490,7 @@ class App(_Base):
         dlg.title("声を聴き比べ")
         dlg.configure(fg_color=BG)
         dlg.transient(self)
+        self._schedule_center_on_main(dlg)
         self._label(dlg, "どの声で聴き比べる？", 16, "bold").pack(
             anchor="w", padx=18, pady=(14, 2))
         self._label(dlg,
@@ -8765,9 +8780,79 @@ class App(_Base):
         except Exception:
             pass
 
+    def _center_on_main(self, dlg):
+        """ポップアップをメインウィンドウの中心に置く。"""
+        try:
+            if not dlg.winfo_exists():
+                return
+            dlg.update_idletasks()
+            # withdraw 中は winfo_width が既定サイズのままのことが
+            # あるため、geometry 指定のサイズを優先する。
+            w = h = 0
+            try:
+                import re as _re
+                _m = _re.match(r"(\d+)x(\d+)", dlg.geometry() or "")
+                if _m:
+                    w, h = int(_m.group(1)), int(_m.group(2))
+            except Exception:
+                pass
+            if w <= 1:
+                w = dlg.winfo_width()
+            if h <= 1:
+                h = dlg.winfo_height()
+            if w <= 1:
+                w = dlg.winfo_reqwidth()
+            if h <= 1:
+                h = dlg.winfo_reqheight()
+            x = self.winfo_rootx() + (self.winfo_width() - w) // 2
+            y = self.winfo_rooty() + (self.winfo_height() - h) // 2
+            try:
+                vx = dlg.winfo_vrootx()
+                vy = dlg.winfo_vrooty()
+                vw = dlg.winfo_vrootwidth()
+                vh = dlg.winfo_vrootheight()
+            except Exception:
+                vx, vy = 0, 0
+                vw = dlg.winfo_screenwidth()
+                vh = dlg.winfo_screenheight()
+            if vw > w:
+                x = max(vx, min(x, vx + vw - w))
+            if vh > h:
+                y = max(vy, min(y, vy + vh - h))
+            dlg.geometry(f"{x:+d}{y:+d}")
+        except Exception:
+            pass
+
+    def _schedule_center_on_main(self, dlg):
+        """表示前に隠し、サイズ確定後に中心へ置いてから出す。
+
+        先に表示すると既定位置に一瞬出てから中心へ跳ぶため、
+        withdraw してから after_idle で配置・表示する。"""
+        state = {"done": False}
+
+        def _center(e=None):
+            if state["done"]:
+                return
+            state["done"] = True
+            try:
+                if not dlg.winfo_exists():
+                    return
+                dlg.deiconify()
+                dlg.update_idletasks()
+                self._center_on_main(dlg)
+                dlg.lift()
+            except Exception:
+                pass
+        try:
+            dlg.withdraw()
+            dlg.after_idle(_center)
+        except Exception:
+            pass
+
     def _mod_dialog_shell(self, dlg, title):
         """ダイアログを MOD 風 (枠なし+タイトル帯+半透明+
         ドラッグ可) にし、最前面の競合も避ける。"""
+        self._schedule_center_on_main(dlg)
         if THEME != "mod":
             self._dlg_above_menu(dlg)
             return
