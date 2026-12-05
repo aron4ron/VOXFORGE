@@ -91,15 +91,51 @@ class Recorder:
 
         def cb(indata, frames, time_info, status):
             try:
-                self.q.put_nowait(indata.copy())
+                self.q.put_nowait(indata[:, 0].copy())
             except queue.Full:
                 pass
 
-        self.stream = sd.InputStream(
-            samplerate=SR, channels=1, dtype="float32",
-            blocksize=BLOCK, device=self.args.input_device,
-            callback=cb)
-        self.stream.start()
+        # プロ向けIF等はモノラルで開けないことがあるため最大chで開く。
+        # 逆に最大ch表示と実際の受付chが食い違う環境もあるため、
+        # チャンネル数エラー時は 1ch/2ch/実最大ch を順に試す。
+        preferred = 1
+        actual_max = 1
+        try:
+            actual_max = int(sd.query_devices(
+                self.args.input_device)["max_input_channels"])
+            preferred = max(1, min(2, actual_max))
+        except Exception:
+            pass
+        candidates = [preferred, 1, 2]
+        if actual_max > 2:
+            candidates.append(actual_max)
+        seen = set()
+        last_error = None
+        for ch in candidates:
+            if ch in seen or ch < 1:
+                continue
+            seen.add(ch)
+            stream = None
+            try:
+                stream = sd.InputStream(
+                    samplerate=SR, channels=ch, dtype="float32",
+                    blocksize=BLOCK, device=self.args.input_device,
+                    callback=cb)
+                stream.start()
+                self.stream = stream
+                return
+            except Exception as e:
+                last_error = e
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                msg = str(e).lower()
+                if ("invalid number of channels" not in msg
+                        and "-9998" not in msg):
+                    raise
+        raise last_error
 
     # ---------- 入力: アプリ (appcap.exe) ----------
     def start_app(self, pid):
