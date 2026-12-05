@@ -62,9 +62,12 @@ def _stem_token(path):
     """audio-separator の出力名から (Stem) 部分を取り出す。
     例: input_(Vocals)_model_xxx.wav -> 'vocals'"""
     b = os.path.basename(path)
-    m = re.search(r"\(([^)]+)\)", b)
-    if m:
-        return m.group(1).lower()
+    # 2段処理では前段の (noreverb) 等がファイル名に残るため、
+    # 最後の括弧が今回のステム名。先頭の括弧で判定すると
+    # デノイズで (other) 側を掴んでほぼ無音になる事故が起きる。
+    ms = re.findall(r"\(([^)]+)\)", b)
+    if ms:
+        return ms[-1].lower()
     return b.lower()
 
 
