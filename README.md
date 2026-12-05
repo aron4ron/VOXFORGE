@@ -7,19 +7,11 @@
 歌声と伴奏の分離、RVC による歌唱変換、声モデルの学習、リアルタイムボイス変換、録音をまとめた、Windows 向けのデスクトップアプリです。
 MODメニュー風の画面から、少ないステップで操作できます。
 
-## 画面イメージ
+## 体験デモ
 
-<img src="images/menu_separate.png" width="290" alt="音声分離"> <img src="images/menu_sing.png" width="290" alt="歌わせる（RVC）">
+**[▶ ブラウザで触れる体験デモ](https://aron4ron.github.io/VOXFORGE/)**
 
-音声分離　／　歌わせる（RVC）
-
-<img src="images/menu_train.png" width="290" alt="声モデル学習"> <img src="images/menu_realtime.png" width="290" alt="リアルタイム変換">
-
-声モデル学習　／　リアルタイム変換
-
-<img src="images/menu_record.png" width="290" alt="録音"> <img src="images/menu_settings.png" width="290" alt="設定">
-
-録音　／　設定
+メニューや設定の操作感を、インストール前にブラウザで試せます（実際の変換は行われません）。
 
 ## できること
 
