@@ -54,7 +54,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.7.2"
+APP_VERSION = "2.7.3"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -408,6 +408,11 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.7.3", [
+        "ファイル選択やメッセージのアイコンを新しいものにしました",
+        "メッセージや確認の表示を、ツールのデザインに合わせて中央に小さく表示するようにしました",
+        "最小化していないときも、タスクバーにアイコンが出るようにしました",
+    ]),
     ("2.7.2", [
         "「変換前にボーカルを整える」で、整えた後の声がほぼ無音になって変換後の声がおかしくなる問題を直しました",
         "エラーレポートの自動送信を、初期設定でオンにしました（設定でオフにできます）",
@@ -1075,7 +1080,7 @@ class App(_Base):
 
         self.title(f"VOXFORGE v{APP_VERSION}")
         try:
-            _ico = os.path.join(BASE, "voxforge.ico")
+            _ico = os.path.join(BASE, "otohen.ico")
             if os.path.exists(_ico):
                 self.iconbitmap(_ico)
         except Exception:
@@ -1261,6 +1266,7 @@ class App(_Base):
         try:
             self.deiconify()
             self.lift()
+            self.after(50, self._ensure_taskbar_icon)
         except Exception:
             pass
 
@@ -2431,6 +2437,26 @@ class App(_Base):
         except Exception:
             pass
 
+    def _ensure_taskbar_icon(self):
+        """枠なし窓でもタスクバーにアイコンを出す (WS_EX_APPWINDOW)。"""
+        try:
+            import ctypes
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            if not hwnd:
+                hwnd = self.winfo_id()
+            GWL_EXSTYLE = -20
+            WS_EX_APPWINDOW = 0x00040000
+            WS_EX_TOOLWINDOW = 0x00000080
+            get = ctypes.windll.user32.GetWindowLongPtrW
+            set_ = ctypes.windll.user32.SetWindowLongPtrW
+            style = get(hwnd, GWL_EXSTYLE)
+            style = (style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW
+            set_(hwnd, GWL_EXSTYLE, style)
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0, 0x0027)  # NOMOVE|NOSIZE|NOZORDER|FRAMECHANGED
+        except Exception:
+            pass
+
     def _toggle_menu_visible(self):
         """ホットキーでウィンドウの表示/非表示を切り替える。"""
         try:
@@ -2456,6 +2482,7 @@ class App(_Base):
         try:
             self.unbind("<Map>")
             self.overrideredirect(True)
+            self.after(50, self._ensure_taskbar_icon)
         except Exception:
             pass
 
@@ -3332,6 +3359,17 @@ class App(_Base):
         dlg.lift()
         dlg.focus_force()
 
+    def _msg_dialog_size(self, text):
+        """短い文では枠を小さく、長い文では広げる。"""
+        text = str(text or "")
+        lines = 0
+        for part in text.split("\n"):
+            lines += max(1, (len(part) + 33) // 34)
+        width = 300 if len(text) <= 24 else (
+            360 if len(text) <= 60 else 440)
+        height = max(118, min(420, 92 + lines * 19))
+        return f"{width}x{height}"
+
     def _mod_confirm_dialog(self, title, text,
                             yes_text="OK", no_text="やめる"):
         """MOD 風の確認ダイアログ。はい=True を返す (モーダル)。"""
@@ -3340,12 +3378,14 @@ class App(_Base):
         dlg.configure(fg_color=BG)
         dlg.transient(self)
         self._mod_dialog_shell(dlg, title)
-        self._label(dlg, text, 12, "normal", TEXT,
-                    wraplength=400).pack(anchor="w", padx=18,
-                                         pady=(14, 8))
+        _size = self._msg_dialog_size(text)
+        self._label(
+            dlg, text, 12, "normal", TEXT, justify="center",
+            wraplength=int(_size.split("x")[0]) - 36).pack(
+            fill="x", padx=18, pady=(12, 6))
         result = {"ok": False}
         brow = ctk.CTkFrame(dlg, fg_color=BG)
-        brow.pack(fill="x", padx=18, pady=(2, 14))
+        brow.pack(anchor="center", padx=18, pady=(2, 14))
 
         def _yes():
             result["ok"] = True
@@ -3364,7 +3404,7 @@ class App(_Base):
                            command=dlg.destroy)
         nb.pack(side="left", padx=(10, 0))
         self.fonts.append((nb, 12, "bold"))
-        dlg.geometry("440x230")
+        dlg.geometry(_size)
         dlg.lift()
         dlg.focus_force()
         try:
@@ -4728,7 +4768,7 @@ class App(_Base):
         if not name:
             return
         if len(name) > 16:
-            messagebox.showinfo("VOXFORGE", "名前は16文字までにしてね")
+            self._mod_msg_dialog("VOXFORGE", "名前は16文字までにしてね")
             return
         ent = {"name": name, "model": self.rt_model,
                "pitch": self.rt_pitch,
@@ -4741,7 +4781,7 @@ class App(_Base):
                 break
         else:
             if len(self.rt_presets) >= 8:
-                messagebox.showinfo(
+                self._mod_msg_dialog(
                     "VOXFORGE", "プリセットは8個までです。"
                     "「削除」で古いのを消してね")
                 return
@@ -4779,10 +4819,10 @@ class App(_Base):
     def _rt_preset_delete_btn(self):
         name = getattr(self, "rt_preset_sel", "")
         if not any(p["name"] == name for p in self.rt_presets):
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "先にプリセットを選んでね")
             return
-        if not messagebox.askyesno(
+        if not self._mod_confirm_dialog(
                 "VOXFORGE",
                 f"プリセット「{name}」を削除しますか？"):
             return
@@ -4798,7 +4838,7 @@ class App(_Base):
         tgt = next((p for p in self.rt_presets
                     if p["name"] == name), None)
         if tgt is None:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "先にプリセットを選んでね")
             return
 
@@ -5742,7 +5782,7 @@ class App(_Base):
             return
         if not os.path.isfile(RVC_VENV_PY) \
                 or not os.path.isfile(REC_ENGINE):
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE", "録音の実行環境が見つかりません")
             return
         out = self._rec_path()
@@ -5751,7 +5791,7 @@ class App(_Base):
         if self.rec_source == "app":
             pid = self._rec_resolve_app_pid()
             if pid is None:
-                messagebox.showinfo(
+                self._mod_msg_dialog(
                     "VOXFORGE",
                     "対象のアプリが見つかりません"
                     "（起動してから録音してね）")
@@ -5760,7 +5800,7 @@ class App(_Base):
         else:
             idx = self.rt_dev_map.get(self.rec_in_dev)
             if idx is None:
-                messagebox.showinfo(
+                self._mod_msg_dialog(
                     "VOXFORGE", "マイクが選ばれていません")
                 return
             cmd += ["--input-device", str(idx)]
@@ -5772,7 +5812,7 @@ class App(_Base):
                 env=self._sub_env(),
                 creationflags=subprocess.CREATE_NO_WINDOW)
         except Exception as e:
-            messagebox.showerror(
+            self._mod_msg_dialog(
                 "VOXFORGE", f"録音を開始できませんでした: {e}")
             self.rec_proc = None
             return
@@ -5875,23 +5915,23 @@ class App(_Base):
         if self.rt_proc or self.proc:
             return
         if not self._train_env_available():
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "RVC の実行環境が見つかりません（この PC では使えません）")
             return
         if not self.rvc_models:
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "学習モデルがまだ入っていません。rvc_models フォルダに"
                 "学習モデルを置くと使えます")
             return
         pth, index = self._rt_model_files()
         if not pth:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "モデルのファイルが見つかりません")
             return
         if not self.rt_dev_loaded:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "デバイスを読み込み中です。少し待ってね")
             self._rt_refresh_devices()
             return
@@ -5901,17 +5941,17 @@ class App(_Base):
         if self.rt_source == "app":
             app_pid = self._rt_resolve_app_pid()
             if app_pid is None:
-                messagebox.showinfo(
+                self._mod_msg_dialog(
                     "VOXFORGE",
                     "選んだアプリが見つかりません。"
                     "アプリを起動してから「更新」してね")
                 return
             if out_idx is None:
-                messagebox.showinfo("VOXFORGE",
+                self._mod_msg_dialog("VOXFORGE",
                                     "出力デバイスを選んでね")
                 return
         elif in_idx is None or out_idx is None:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "入力と出力のデバイスを選んでね")
             return
         cmd = [RVC_VENV_PY, RT_ENGINE, "--pth", pth,
@@ -5943,7 +5983,7 @@ class App(_Base):
                 errors="replace", env=self._sub_env(),
                 creationflags=subprocess.CREATE_NO_WINDOW)
         except Exception as e:
-            messagebox.showerror(
+            self._mod_msg_dialog(
                 "VOXFORGE", _wrap_error(f"起動に失敗しました: {e}"))
             return
         self.rt_proc = proc
@@ -6956,12 +6996,12 @@ class App(_Base):
         if self._rvc_ready():
             return False
         if setup_available() and not os.path.exists(RVC_VENV_PY):
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "RVC の実行環境がまだ入っていません。\n"
                 "右上の「⚙ 設定」→「追加セットアップ」から RVC を入れると使えます")
             return True
-        messagebox.showinfo(
+        self._mod_msg_dialog(
             "VOXFORGE",
             "学習モデルがまだ使える状態ではありません。\n"
             "rvc_models フォルダに学習モデルを置くと使えます")
@@ -7085,7 +7125,7 @@ class App(_Base):
             return
         if len(self.presets) >= 4 and \
                 name not in [p["name"] for p in self.presets]:
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "プリセットは4つまでです。いらないものを削除してから保存してね")
             return
@@ -7098,7 +7138,7 @@ class App(_Base):
             self.presets.append({"name": name, "data": data})
         self.preset_sel = name
         self._store_presets()
-        messagebox.showinfo("VOXFORGE", f"「{name}」を保存しました")
+        self._mod_msg_dialog("VOXFORGE", f"「{name}」を保存しました")
 
     def _apply_preset(self, name):
         p = next((x for x in self.presets if x["name"] == name), None)
@@ -7141,13 +7181,13 @@ class App(_Base):
         name = self.preset_sel
         if not name:
             return
-        if not messagebox.askyesno(
+        if not self._mod_confirm_dialog(
                 "VOXFORGE", f"プリセット「{name}」を削除しますか？"):
             return
         self.presets = [p for p in self.presets if p["name"] != name]
         self.preset_sel = ""
         self._store_presets()
-        messagebox.showinfo("VOXFORGE", f"「{name}」を削除しました")
+        self._mod_msg_dialog("VOXFORGE", f"「{name}」を削除しました")
 
     def _play_chime(self):
         """変換完了の通知音 (小さなシステム音を1回だけ)。"""
@@ -7191,7 +7231,7 @@ class App(_Base):
         try:
             shutil.copyfile(path, dst)
         except Exception:
-            messagebox.showerror("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                  "声ファイルのコピーに失敗しました")
             return
         self.vc_refs.append({"name": name, "path": dst})
@@ -7199,7 +7239,7 @@ class App(_Base):
         save_settings(self.settings)
         self._rebuild_ref_menu()
         self._set_vc_ref(dst)
-        messagebox.showinfo("VOXFORGE", f"「{name}」を追加しました")
+        self._mod_msg_dialog("VOXFORGE", f"「{name}」を追加しました")
 
     def _delete_vc_ref(self):
         """選択中の登録ボイスを削除する。内蔵ずんだもん (path="") は消せない。
@@ -7210,12 +7250,12 @@ class App(_Base):
         refdir = os.path.join(BASE, "vc_refs")
         if os.path.dirname(os.path.abspath(path)) != \
                 os.path.abspath(refdir):
-            messagebox.showerror("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                  "登録フォルダの外のファイルは消せません")
             return
         name = next((r["name"] for r in self.vc_refs
                      if r["path"] == path), "この声")
-        if not messagebox.askyesno(
+        if not self._mod_confirm_dialog(
                 "VOXFORGE",
                 f"「{name}」を削除しますか？\n"
                 "（内蔵の声は消えません）"):
@@ -7223,7 +7263,7 @@ class App(_Base):
         try:
             os.remove(path)
         except Exception:
-            messagebox.showerror("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                  "声ファイルを消せませんでした")
             return
         self.vc_refs = [r for r in self.vc_refs if r["path"] != path]
@@ -7231,7 +7271,7 @@ class App(_Base):
         save_settings(self.settings)
         self._rebuild_ref_menu()
         self._set_vc_ref("")
-        messagebox.showinfo("VOXFORGE", f"「{name}」を削除しました")
+        self._mod_msg_dialog("VOXFORGE", f"「{name}」を削除しました")
 
     def _show_recent_outputs(self):
         try:
@@ -7471,7 +7511,7 @@ class App(_Base):
             return
         path = self._newest_output()
         if not path:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "まだ出力ファイルがありません")
             return
         self._play(path, loop=False)
@@ -7582,7 +7622,7 @@ class App(_Base):
                 pass
             self._setup_dlg = None
         if (self.proc or self.rt_proc) and not self.setup_running:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "変換中は追加セットアップを開けません")
             return
         dlg = ctk.CTkToplevel(self)
@@ -7806,7 +7846,7 @@ class App(_Base):
 
     def _start_setup_group(self, group):
         if self.proc:
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "変換中は追加セットアップを実行できません")
             return
@@ -7838,8 +7878,7 @@ class App(_Base):
                        f"必要容量: {group['size']}\n"
                        "ダウンロードしながら構築するので、時間と通信量が"
                        "かかります。はじめますか？")
-        if not messagebox.askyesno("VOXFORGE", confirm,
-                                   parent=self._setup_dlg):
+        if not self._mod_confirm_dialog("VOXFORGE", confirm):
             return
         self.setup_running = True
         self._setup_run = {"group": group, "steps": steps, "idx": 0,
@@ -8019,12 +8058,12 @@ class App(_Base):
 
     def _enqueue_current(self):
         if self.mode in ("realtime", "record", "settings"):
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "キューに入れられるのは音声分離・歌わせる・学習だけです")
             return
         if not self.input_path:
-            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            self._mod_msg_dialog("VOXFORGE", "先にファイルを選んでね")
             return
         cmd = self._build_main_cmd()
         if cmd is None:
@@ -8102,12 +8141,12 @@ class App(_Base):
         if self.proc:
             return False
         if getattr(self, "setup_running", False):
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "追加セットアップ中は変換できません。終わるまで待ってね")
             return False
         if not os.path.exists(VENV_PY):
-            messagebox.showerror("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                  "変換エンジンが見つかりません（venv）")
             return False
         self.job_kind = kind
@@ -8192,7 +8231,7 @@ class App(_Base):
         if self.proc:
             return
         if not self.input_path:
-            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            self._mod_msg_dialog("VOXFORGE", "先にファイルを選んでね")
             return
         if self.mode == "train":
             # 学習は素材1つだけ使う (まとめて変換はしない)
@@ -8214,11 +8253,11 @@ class App(_Base):
         終わったら入力をクリーニング版に差し替えて学習を開始する
         (ジョブの直列化は通常の _launch の仕組みに従う)。"""
         if self.proc:
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE", "いま別の処理中です。終わってから押してね")
             return
         if not self.input_path:
-            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            self._mod_msg_dialog("VOXFORGE", "先にファイルを選んでね")
             return
         cmd = [VENV_PY, ENGINE, "--input", self.input_path,
                "--mode", "clean_material",
@@ -8258,13 +8297,13 @@ class App(_Base):
         """モデル学習の開始: 環境とモデル名を確かめてから engine を回す。
         同名モデルがあるときは上書き確認を出す (勝手に消さない)。"""
         if not self._train_env_available():
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "学習の実行環境が見つかりません（この PC では学習できません）")
             return None
         name = self.train_name_entry.get().strip()
         if not name:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "モデルの名前を入れてね")
             return None
         if len(name) > 40 or \
@@ -8275,7 +8314,7 @@ class App(_Base):
                     "CON", "PRN", "AUX", "NUL") or \
                 re.match(r"^(COM|LPT)[1-9]$",
                          name.split(".")[0].upper()):
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "モデルの名前は40文字までにしてね。"
                 "ファイル名に使えない文字 "
@@ -8284,7 +8323,7 @@ class App(_Base):
         self.train_name = name
         if self.material_warnings \
                 and self._material_path == self.input_path:
-            if not messagebox.askokcancel(
+            if not self._mod_confirm_dialog(
                     "VOXFORGE",
                     "素材チェックで気になる点があります。\n・"
                     + "\n・".join(self.material_warnings)
@@ -8295,7 +8334,7 @@ class App(_Base):
                                    "Applio", "logs", name)
         if name in [m["name"] for m in scan_rvc_models()] \
                 or os.path.isdir(applio_logs):
-            if not messagebox.askyesno(
+            if not self._mod_confirm_dialog(
                     "VOXFORGE",
                     f"「{name}」という名前のモデルがもうあります。\n"
                     "消して新しく学習し直しますか？"):
@@ -8390,7 +8429,7 @@ class App(_Base):
         if self.proc:
             return
         if not self.input_path:
-            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            self._mod_msg_dialog("VOXFORGE", "先にファイルを選んでね")
             return
         if self.sing_engine == "rvc" and self._rvc_blocked():
             return
@@ -8432,17 +8471,17 @@ class App(_Base):
         if self._rvc_blocked():
             return
         if not voicevox_available():
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "読み上げ用の音声エンジン（VOICEVOX）が見つかりません")
             return
         text = self.tts_box.get("1.0", "end").strip()
         if not text:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "読み上げる文章を書いてね")
             return
         if len(text) > 2000:
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "文章が長すぎます。2000文字までに分けて読み上げてね")
             return
@@ -8479,15 +8518,15 @@ class App(_Base):
 
     def _open_compare(self):
         if self.proc:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "変換中は聴き比べできません")
             return
         if not self.input_path:
-            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            self._mod_msg_dialog("VOXFORGE", "先にファイルを選んでね")
             return
         choices = self._voice_choices()
         if len(choices) < 2:
-            messagebox.showinfo("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                 "聴き比べには声が2つ以上必要です")
             return
         dlg = ctk.CTkToplevel(self)
@@ -8545,7 +8584,7 @@ class App(_Base):
     def _start_compare(self, dlg, choices, vars_):
         picked = [c for c in choices if vars_[c["label"]].get()]
         if len(picked) < 2:
-            messagebox.showinfo("VOXFORGE", "声を2つ以上選んでね",
+            self._mod_msg_dialog("VOXFORGE", "声を2つ以上選んでね",
                                 parent=dlg)
             return
         try:
@@ -8570,7 +8609,7 @@ class App(_Base):
             with open(cpath, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, ensure_ascii=False)
         except Exception:
-            messagebox.showerror("VOXFORGE",
+            self._mod_msg_dialog("VOXFORGE",
                                  "聴き比べの準備に失敗しました")
             return
         cmd = [VENV_PY, ENGINE, "--input", self.input_path,
@@ -8620,7 +8659,7 @@ class App(_Base):
 
     def _load_recognized_lyrics(self):
         if not self.input_path:
-            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            self._mod_msg_dialog("VOXFORGE", "先にファイルを選んでね")
             return
         stem = os.path.splitext(os.path.basename(self.input_path))[0]
         stem = stem.strip().rstrip(". ")
@@ -8628,14 +8667,14 @@ class App(_Base):
             stem = stem.replace(ch, "_")
         path = os.path.join(OUTDIR, f"{stem}_ずんだもん歌詞.txt")
         if not os.path.exists(path):
-            messagebox.showinfo(
+            self._mod_msg_dialog(
                 "VOXFORGE",
                 "この曲の聞き取り歌詞はまだないよ。歌詞なしで1回変換すると作られます")
             return
         try:
             text = open(path, encoding="utf-8").read()
         except Exception:
-            messagebox.showinfo("VOXFORGE", "歌詞ファイルを読み込めませんでした")
+            self._mod_msg_dialog("VOXFORGE", "歌詞ファイルを読み込めませんでした")
             return
         self.lyrics_box.delete("1.0", "end")
         self.lyrics_box.insert("1.0", text)
@@ -8651,14 +8690,14 @@ class App(_Base):
         if self.mode == "separate":
             self._sep_preview()
             return
-        messagebox.showinfo(
+        self._mod_msg_dialog(
             "VOXFORGE",
             "試聴は「声と音楽を分ける」のときに使えます")
 
     def _sep_preview(self):
         """分離モードの試聴: 冒頭30秒を仮分離してミキサーで試せるようにする。"""
         if not self.input_path:
-            messagebox.showinfo("VOXFORGE", "先にファイルを選んでね")
+            self._mod_msg_dialog("VOXFORGE", "先にファイルを選んでね")
             return
         stem = os.path.splitext(os.path.basename(self.input_path))[0]
         # engine 側の safe_stem と揃える
@@ -8937,23 +8976,26 @@ class App(_Base):
         dlg.configure(fg_color=BG)
         dlg.transient(self)
         self._mod_dialog_shell(dlg, title)
-        self._label(dlg, text, 12, "normal", TEXT,
-                    wraplength=400).pack(anchor="w", padx=18,
-                                         pady=(14, 8))
+        _size = self._msg_dialog_size(text)
+        self._label(
+            dlg, text, 12, "normal", TEXT, justify="center",
+            wraplength=int(_size.split("x")[0]) - 36).pack(
+            fill="x", padx=18, pady=(12, 6))
         brow = ctk.CTkFrame(dlg, fg_color=BG)
-        brow.pack(fill="x", padx=18, pady=(2, 14))
+        brow.pack(anchor="center", padx=18, pady=(2, 14))
         okb = ctk.CTkButton(brow, text="OK", fg_color=ACCENT,
                             text_color="#04222B", width=110,
                             corner_radius=0, command=dlg.destroy)
         okb.pack(side="left")
         self.fonts.append((okb, 12, "bold"))
-        dlg.geometry("440x190")
+        dlg.geometry(_size)
         dlg.lift()
         dlg.focus_force()
         try:
             dlg.grab_set()
         except Exception:
             pass
+        self.wait_window(dlg)
 
     def _show_update_dialog(self, ver):
         """更新通知ダイアログ。「今すぐ更新」でインストーラーを
@@ -9355,7 +9397,7 @@ class App(_Base):
                                                 padx=(6, 0))
                         except Exception:
                             pass
-                    messagebox.showerror("VOXFORGE",
+                    self._mod_msg_dialog("VOXFORGE",
                                          _wrap_error(line[6:]))
         except queue.Empty:
             pass
@@ -9389,7 +9431,7 @@ class App(_Base):
                         "--multi"]
             subprocess.Popen(args, close_fds=True)
         except Exception as e:
-            messagebox.showerror(
+            self._mod_msg_dialog(
                 "VOXFORGE", f"もう1つの起動に失敗しました: {e}")
 
 
