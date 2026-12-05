@@ -59,6 +59,149 @@ def fail(msg):
     return 1
 
 
+class _Reverb:
+    """軽量リバーブ (Freeverb 風)。wet=0 のときは素通し。"""
+
+    def __init__(self, sr=48000):
+        from scipy.signal import lfilter  # noqa: F401 (存在確認)
+        s = sr / 44100.0
+        self.combs = []
+        for dly in (1116, 1188, 1277, 1356):
+            d = max(1, int(round(dly * s)))
+            g, damp = 0.80, 0.30
+            import numpy as np
+            b = np.zeros(d + 2)
+            b[0] = 1.0
+            a = np.zeros(d + 2)
+            a[0] = 1.0
+            a[d] = -g * (1.0 - damp)
+            a[d + 1] = -g * damp
+            self.combs.append((b, a, np.zeros(d + 1)))
+        self.allpasses = []
+        for dly in (556, 441):
+            d = max(1, int(round(dly * s)))
+            g = 0.5
+            import numpy as np
+            b = np.zeros(d + 1)
+            b[0] = -g
+            b[d] = 1.0
+            a = np.zeros(d + 1)
+            a[0] = 1.0
+            a[d] = -g
+            self.allpasses.append((b, a, np.zeros(d)))
+
+    def process(self, x, wet):
+        import numpy as np
+        from scipy.signal import lfilter
+        if wet <= 0.001 or len(x) == 0:
+            return x
+        acc = np.zeros_like(x)
+        new_combs = []
+        for b, a, zi in self.combs:
+            y, zf = lfilter(b, a, x, zi=zi)
+            new_combs.append((b, a, zf))
+            acc += y
+        self.combs = new_combs
+        acc *= 0.25
+        new_aps = []
+        for b, a, zi in self.allpasses:
+            acc, zf = lfilter(b, a, acc, zi=zi)
+            new_aps.append((b, a, zf))
+        self.allpasses = new_aps
+        return ((1.0 - wet) * x + wet * acc * 0.8).astype("float32")
+
+
+class _SpectralNR:
+    """ストリーミング型スペクトルゲート (雑音除去)。
+    process(block) は入力と同長のブロックを返す (遅延 1024 サンプル)。
+    ノイズ推定は「静かなフレームだけを集めた過去約1秒の最小スペクトル」
+    にバイアス補正を掛けたもの。発話中は推定を凍結する。"""
+
+    N = 2048
+    HOP = 1024
+    HIST = 48        # 約1秒分のフレーム
+    BIAS = 1.35      # 25パーセンタイル→代表値への補正
+
+    def __init__(self, strength=0.7):
+        import numpy as np
+        from collections import deque
+        self.strength = float(strength)
+        self.win = np.hanning(self.N).astype("float32")
+        # 生産が発信に追いつくよう N-HOP 分だけ先行ゼロでプライミング
+        self.in_buf = np.zeros(self.N - self.HOP, dtype="float32")
+        self.out_buf = np.zeros(0, dtype="float32")
+        self._frames = 0
+        self._emitted = 0
+        self.hist = deque(maxlen=self.HIST)
+        self.noise = None
+        self.noise_rms = None
+        self.hang = 0
+        self.g_prev = None
+
+    def _frame(self, frame):
+        import numpy as np
+        spec = np.fft.rfft(frame * self.win)
+        mag = np.abs(spec)
+        frms = float(np.sqrt(np.mean(frame ** 2))) + 1e-9
+        if self.noise_rms is None:
+            self.noise_rms = frms
+        if frms > 2.2 * self.noise_rms:
+            self.hang = 8
+        ingest = False
+        if self.hang > 0:
+            self.hang -= 1
+        elif frms < 1.6 * self.noise_rms:
+            ingest = True
+        if ingest:
+            self.noise_rms = 0.95 * self.noise_rms + 0.05 * frms
+            self.hist.append(mag)
+        elif self.noise is not None:
+            self.hist.append(self.noise / self.BIAS)
+        if self.hist:
+            self.noise = np.percentile(
+                np.stack(list(self.hist)), 25, axis=0) * self.BIAS
+        if self.noise is None:
+            return np.fft.irfft(spec, n=self.N).astype("float32")
+        alpha = 1.0 + 0.8 * self.strength
+        floor = 0.02 + 0.13 * (1.0 - self.strength)
+        g = (mag - alpha * self.noise) / (mag + 1e-9)
+        g = np.clip(g, floor, 1.0)
+        if self.g_prev is not None:
+            g = np.maximum(g, self.g_prev * 0.75)
+        self.g_prev = g
+        return np.fft.irfft(spec * g, n=self.N).astype("float32")
+
+    def process(self, block):
+        import numpy as np
+        self.in_buf = np.concatenate([self.in_buf, block])
+        while len(self.in_buf) >= self.N:
+            frame = self.in_buf[:self.N]
+            self.in_buf = self.in_buf[self.HOP:]
+            out_frame = self._frame(frame)
+            start = self._frames * self.HOP - self._emitted
+            if start < 0:
+                out_frame = out_frame[-start:]
+                start = 0
+            need = start + len(out_frame)
+            if len(self.out_buf) < need:
+                self.out_buf = np.concatenate(
+                    [self.out_buf,
+                     np.zeros(need - len(self.out_buf),
+                              dtype="float32")])
+            self.out_buf[start:need] += out_frame
+            self._frames += 1
+        n = len(block)
+        if len(self.out_buf) >= n:
+            out = self.out_buf[:n].copy()
+            self.out_buf = self.out_buf[n:]
+        else:
+            out = np.zeros(n, dtype="float32")
+            out[:len(self.out_buf)] = self.out_buf
+            self.out_buf = np.zeros(0, dtype="float32")
+        self._emitted += n
+        return out.astype("float32")
+
+
 def make_changer(args):
     """Applio の VoiceChanger を作る。cwd と sys.path を Applio に合わせる。"""
     if not os.path.isdir(APPLIO_DIR):
@@ -203,6 +346,21 @@ class Streamer:
         self.bypass = False  # True の間は変換せず素の声をそのまま出す
         self.gain_db = float(getattr(args, "gain_db", 0.0))
         self.gain = 10 ** (self.gain_db / 20)
+        self.reverb_wet = float(getattr(args, "reverb", 0.0))
+        self._reverb = None
+        try:
+            self._reverb = _Reverb(SR)
+        except Exception:
+            self._reverb = None
+        self.nr_on = bool(int(getattr(args, "nr", 0)))
+        self.nr_strength = float(getattr(args, "nr_strength", 0.7))
+        self._nr = None
+        if self.nr_on:
+            try:
+                self._nr = _SpectralNR(self.nr_strength)
+            except Exception:
+                self._nr = None
+                self.nr_on = False
         self._out_cur = None
         self._out_off = 0
         self._mon_cur = None
@@ -348,10 +506,12 @@ class Streamer:
         return out
 
     def _out_cb(self, outdata, frames, time_info, status):
-        outdata[:, 0] = self._pull(self.out_q, "_out_cur", "_out_off", frames)
+        data = self._pull(self.out_q, "_out_cur", "_out_off", frames)
+        outdata[:] = data.reshape(-1, 1)
 
     def _mon_cb(self, outdata, frames, time_info, status):
-        outdata[:, 0] = self._pull(self.mon_q, "_mon_cur", "_mon_off", frames)
+        data = self._pull(self.mon_q, "_mon_cur", "_mon_off", frames)
+        outdata[:] = data.reshape(-1, 1)
 
     # --- モデル切り替え (ワーカースレッドから呼ぶ) ---
     def _swap_model(self, pth, index):
@@ -382,19 +542,86 @@ class Streamer:
         print(f"RT_MODEL {name}", flush=True)
 
     # --- モニター出力先の切り替え (ワーカースレッドから呼ぶ) ---
+    # --- デバイスのネイティブなチャンネル数 ---
+    # プロ向けオーディオIF (Audient 等) はモノラル (1ch) では開けず
+    # "Invalid number of channels" になるため、デバイスの最大ch
+    # (最大2) で開く。入力は ch0 を使い、出力は全chに同じ音を出す。
+    def _in_ch(self, idx):
+        try:
+            import sounddevice as sd
+            info = sd.query_devices(idx)
+            return max(1, min(2, int(info["max_input_channels"])))
+        except Exception:
+            return 1
+
+    def _out_ch(self, idx):
+        try:
+            import sounddevice as sd
+            info = sd.query_devices(idx)
+            return max(1, min(2, int(info["max_output_channels"])))
+        except Exception:
+            return 1
+
+    def _open_stream(self, kind, idx, callback):
+        """入出力ストリームを開く。チャンネル数エラー時は別chで再試行。
+
+        query_devices の最大chと、Windows側の共有形式やドライバが
+        実際に受け付けるchが食い違う環境がある (最大2ch表示でも
+        2chで開けず Invalid number of channels になる等)。そのため
+        推奨chで失敗したら 1ch/2ch (および実最大ch) を順に試す。
+        入力は ch0 のみ使用し、出力は全chへ同じ音を出すため、
+        どのch数で開けても処理は変わらない。"""
+        import sounddevice as sd
+        if kind == "input":
+            cls = sd.InputStream
+            preferred = self._in_ch(idx)
+            key = "max_input_channels"
+        else:
+            cls = sd.OutputStream
+            preferred = self._out_ch(idx)
+            key = "max_output_channels"
+        candidates = [preferred, 1, 2]
+        try:
+            actual_max = int(sd.query_devices(idx)[key])
+            if actual_max > 2:
+                candidates.append(actual_max)
+        except Exception:
+            pass
+        seen = set()
+        last_error = None
+        for channels in candidates:
+            if channels in seen or channels < 1:
+                continue
+            seen.add(channels)
+            stream = None
+            try:
+                stream = cls(
+                    samplerate=SR, blocksize=self.block, device=idx,
+                    channels=channels, dtype="float32",
+                    latency="low", callback=callback)
+                stream.start()
+                return stream
+            except Exception as e:
+                last_error = e
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                msg = str(e).lower()
+                if ("invalid number of channels" not in msg
+                        and "-9998" not in msg):
+                    raise
+        raise last_error
+
     def _open_monitor(self, idx):
         import queue
         import sounddevice as sd
         q = queue.Queue(maxsize=6)
-        stream = sd.OutputStream(
-            samplerate=SR, blocksize=self.block, device=idx,
-            channels=1, dtype="float32", latency="low",
-            callback=self._mon_cb)
         self.mon_q = q
         self._mon_cur = None
         self._mon_off = 0
-        stream.start()
-        return stream
+        return self._open_stream("output", idx, self._mon_cb)
 
     def _swap_monitor(self, idx):
         old_stream, old_device = self.mon_stream, self.mon_device
@@ -439,11 +666,8 @@ class Streamer:
                 pass
             self.out_stream = None
         try:
-            stream = sd.OutputStream(
-                samplerate=SR, blocksize=self.block, device=idx,
-                channels=1, dtype="float32", latency="low",
-                callback=self._out_cb)
-            stream.start()
+            stream = self._open_stream(
+                "output", idx, self._out_cb)
             self.out_stream = stream
             self.args.output_device = idx
             print(f"RT_OUTPUT {idx}", flush=True)
@@ -451,24 +675,15 @@ class Streamer:
             print(f"RT_OUTPUT_ERROR {e}", flush=True)
             if old_device is not None:
                 try:
-                    stream = sd.OutputStream(
-                        samplerate=SR, blocksize=self.block,
-                        device=old_device, channels=1,
-                        dtype="float32", latency="low",
-                        callback=self._out_cb)
-                    stream.start()
+                    stream = self._open_stream(
+                        "output", old_device, self._out_cb)
                     self.out_stream = stream
                 except Exception:
                     self.out_stream = None
 
     def _open_mic(self, idx):
         import sounddevice as sd
-        stream = sd.InputStream(
-            samplerate=SR, blocksize=self.block, device=idx,
-            channels=1, dtype="float32", latency="low",
-            callback=self._in_cb)
-        stream.start()
-        return stream
+        return self._open_stream("input", idx, self._in_cb)
 
     def _swap_input_mic(self, idx):
         old_kind = self.input_kind
@@ -546,6 +761,16 @@ class Streamer:
                 continue
             if self.gain != 1.0:
                 block = block * self.gain
+            if self.nr_on:
+                if self._nr is None:
+                    try:
+                        self._nr = _SpectralNR(self.nr_strength)
+                    except Exception:
+                        self._nr = None
+                        self.nr_on = False
+                if self._nr is not None:
+                    self._nr.strength = self.nr_strength
+                    block = self._nr.process(block)
             if self.rec_file is not None:
                 try:
                     self.rec_file.write(block)
@@ -574,6 +799,11 @@ class Streamer:
                 ms = (time.perf_counter() - t0) * 1000
             self.times.append(ms)
             out = out.astype("float32", copy=False)
+            if self.reverb_wet > 0.001 and self._reverb is not None:
+                try:
+                    out = self._reverb.process(out, self.reverb_wet)
+                except Exception:
+                    pass
             for q in (self.out_q, self.mon_q):
                 if q is None:
                     continue
@@ -623,6 +853,12 @@ class Streamer:
                         elif key == "gate":
                             self.changer.vc_model.input_sensitivity = \
                                 10 ** (float(val) / 20)
+                        elif key == "reverb":
+                            self.reverb_wet = float(val)
+                        elif key == "nr":
+                            self.nr_on = val.strip() not in ("0", "")
+                        elif key == "nr_strength":
+                            self.nr_strength = float(val)
                         elif key == "gain_db":
                             self.gain_db = float(val)
                             self.gain = 10 ** (self.gain_db / 20)
@@ -662,29 +898,17 @@ class Streamer:
         block = self.block
         app_mode = getattr(self.args, "app_pid", None) is not None
         if not app_mode:
-            self.in_stream = sd.InputStream(
-                samplerate=SR, blocksize=block,
-                device=self.args.input_device, channels=1,
-                dtype="float32", latency="low", callback=self._in_cb)
-        self.out_stream = sd.OutputStream(
-            samplerate=SR, blocksize=block,
-            device=self.args.output_device, channels=1,
-            dtype="float32", latency="low", callback=self._out_cb)
+            self.in_stream = self._open_stream(
+                "input", self.args.input_device, self._in_cb)
+        self.out_stream = self._open_stream(
+            "output", self.args.output_device, self._out_cb)
         if self.args.monitor_device is not None:
-            self.mon_stream = sd.OutputStream(
-                samplerate=SR, blocksize=block,
-                device=self.args.monitor_device,
-                channels=1, dtype="float32", latency="low",
-                callback=self._mon_cb)
+            self.mon_stream = self._open_stream(
+                "output", self.args.monitor_device, self._mon_cb)
         worker = threading.Thread(target=self._worker, daemon=True)
         watcher = threading.Thread(target=self._stdin_watch, daemon=True)
         if app_mode:
             self._start_app_reader(self.args.app_pid)
-        else:
-            self.in_stream.start()
-        self.out_stream.start()
-        if self.mon_stream:
-            self.mon_stream.start()
         worker.start()
         watcher.start()
         try:
@@ -752,6 +976,9 @@ def main():
     ap.add_argument("--protect", type=float, default=0.5)
     ap.add_argument("--gate", type=float, default=-50.0)
     ap.add_argument("--gain-db", type=float, default=0.0)
+    ap.add_argument("--reverb", type=float, default=0.0)
+    ap.add_argument("--nr", type=int, default=0)
+    ap.add_argument("--nr-strength", type=float, default=0.7)
     ap.add_argument("--block", type=float, default=0.25)
     ap.add_argument("--device", default="")
     ap.add_argument("--input-device", type=int, default=None)
