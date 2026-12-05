@@ -54,7 +54,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.7.1"
+APP_VERSION = "2.7.2"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -408,6 +408,10 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.7.2", [
+        "「変換前にボーカルを整える」で、整えた後の声がほぼ無音になって変換後の声がおかしくなる問題を直しました",
+        "エラーレポートの自動送信を、初期設定でオンにしました（設定でオフにできます）",
+    ]),
     ("2.7.1", [
         "通知や設定などのポップアップが、ツールの中心に出るようにしました",
         "同じ曲で生成しても、前のファイルに上書きされず番号付きで保存するようにしました",
@@ -993,7 +997,7 @@ class App(_Base):
         self.always_on_top = bool(
             self.settings.get("always_on_top", False))
         self.report_auto = bool(
-            self.settings.get("report_auto", False))
+            self.settings.get("report_auto", True))
         # 見た目カスタマイズ (v2.6.0): 透明度・背景色・ボタン色
         try:
             self.ui_alpha = float(self.settings.get("ui_alpha", 0.88))
