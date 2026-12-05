@@ -16,6 +16,9 @@
        display:flex; flex-direction:column; align-items:center; padding:18px 0 30px}
   .cap{font-size:12px; color:var(--sub); margin:0 12px 12px; text-align:center; line-height:1.7}
   .cap a{color:var(--accent)}
+  #back{background:var(--btn); color:var(--text); border:1px solid var(--btn-border);
+        font-size:12px; font-weight:700; padding:6px 14px; cursor:pointer; font-family:inherit; margin-bottom:8px}
+  #back:hover{background:#2A3644}
   #scale{transform-origin:top center}
   #win{width:600px; height:740px; background:var(--bg); border:1px solid var(--border);
        display:flex; flex-direction:column; overflow:hidden}
@@ -118,14 +121,15 @@
 </style>
 </head>
 <body>
-<p class="cap">VOXFORGE 体験デモ ― 実際の画面を再現しています。自由に触ってみてください（変換は行われません）。<br>
+<p class="cap"><button id="back">← 戻る</button><br>
+VOXFORGE 体験デモ ― 実際の画面を再現しています。自由に触ってみてください（変換は行われません）。<br>
 本体は <a href="https://github.com/aron4ron/VOXFORGE/releases">Releases</a> からダウンロードできます。</p>
 
 <div id="scale"><div id="win">
   <div id="strip">
     <span class="t">VOXFORGE</span><span class="v">v2.7.0</span><span class="sp"></span>
     <span class="st">● 分離</span><span class="st">● RVC</span><span class="st">● vbcable</span><span class="st">● 高品質</span>
-    <button class="winbtn" data-demo="最小化">－</button><button class="winbtn" data-demo="閉じる">✕</button>
+    <button class="winbtn" data-demo="最小化">－</button><button class="winbtn" id="closebtn" title="戻る">✕</button>
   </div>
 
   <div id="body">
@@ -427,6 +431,12 @@ $$('[data-pick]').forEach(b=>b.onclick=()=>{
   say('ファイルを選んだことにしました（デモ）');
 });
 $$('[data-demo]').forEach(b=>b.onclick=()=>say('「'+b.dataset.demo+'」はデモでは動きません'));
+function goBack(){
+  if(history.length>1) history.back();
+  else location.href='https://github.com/aron4ron/VOXFORGE';
+}
+$('#back').onclick=goBack;
+$('#closebtn').onclick=goBack;
 function srcToggle(groupId,micId,appId){
   const g=$(groupId); if(!g)return;
   g.addEventListener('click',e=>{
