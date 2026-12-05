@@ -146,9 +146,12 @@ def _fingerprint(path):
 
 
 
-SEP_ENGINE = "demucs"
+SEP_ENGINE = "roformer"
 SEP_VENV_PY = os.path.join(BASE, "sep_venv", "Scripts", "python.exe")
 SEP_ROFORMER_PY = os.path.join(BASE, "sep_roformer.py")
+# v2.7.0: 高品質分離のモデルは選択式 (既定は従来の ep_317)
+SEP_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+CLEAN_ENGINE_PY = os.path.join(BASE, "clean_engine.py")
 
 
 def separate_roformer(wav, workdir, fingerprint=""):
@@ -159,11 +162,11 @@ def separate_roformer(wav, workdir, fingerprint=""):
     vocals = os.path.join(cache, "vocals.wav")
     accomp = os.path.join(cache, "no_vocals.wav")
     marker = os.path.join(cache, "source.txt")
+    want_mark = fingerprint + ":rof:" + SEP_ROFORMER_MODEL
     if fingerprint and os.path.exists(vocals) and os.path.exists(accomp) \
             and os.path.exists(marker):
         try:
-            if open(marker, encoding="utf-8").read().strip() == \
-                    fingerprint + ":roformer":
+            if open(marker, encoding="utf-8").read().strip() == want_mark:
                 status("分離済みの音声を使います")
                 return vocals, accomp
         except Exception:
@@ -175,7 +178,8 @@ def separate_roformer(wav, workdir, fingerprint=""):
     status("高品質で声と音楽を分けています…（数分かかります）")
     os.makedirs(cache, exist_ok=True)
     r = run([SEP_VENV_PY, SEP_ROFORMER_PY,
-             "--input", wav, "--outdir", cache])
+             "--input", wav, "--outdir", cache,
+             "--model", SEP_ROFORMER_MODEL])
     if r.returncode != 0 or not os.path.exists(vocals) \
             or not os.path.exists(accomp):
         raise RuntimeError("高品質分離に失敗しました: "
@@ -183,10 +187,76 @@ def separate_roformer(wav, workdir, fingerprint=""):
     if fingerprint:
         try:
             with open(marker, "w", encoding="utf-8") as f:
-                f.write(fingerprint + ":roformer")
+                f.write(want_mark)
         except Exception:
             pass
     return vocals, accomp
+
+
+def _run_clean_engine(cli_args, outdir):
+    """clean_engine.py を sep_venv で実行し、cleaned.wav のパスを返す。
+    部品が無い・失敗した場合は None (呼び出し側で判断する)。"""
+    if not os.path.exists(SEP_VENV_PY) \
+            or not os.path.exists(CLEAN_ENGINE_PY):
+        return None
+    r = run([SEP_VENV_PY, CLEAN_ENGINE_PY] + cli_args)
+    out = os.path.join(outdir, "cleaned.wav")
+    if r.returncode == 0 and os.path.exists(out):
+        return out
+    return None
+
+
+def preclean_vocals(vocals, workdir, fingerprint=""):
+    """項目7: 分離したボーカルにデリバーブ (弱め) + 軽いデノイズを
+    掛けてから RVC に渡す。結果は workdir\\preclean にキャッシュする
+    (marker に fingerprint + ":preclean1")。部品が無い・失敗した場合は
+    変換自体は止めず、元のボーカルをそのまま返す。"""
+    cdir = os.path.join(workdir, "preclean")
+    cleaned = os.path.join(cdir, "cleaned.wav")
+    marker = os.path.join(cdir, "source.txt")
+    want = fingerprint + ":preclean1"
+    if fingerprint and os.path.exists(cleaned) \
+            and os.path.exists(marker):
+        try:
+            if open(marker, encoding="utf-8").read().strip() == want:
+                status("下ごしらえ済みのボーカルを使います")
+                return cleaned
+        except Exception:
+            pass
+    status("ボーカルを整えています…（残響とノイズを軽く取ります）")
+    got = _run_clean_engine(
+        ["--input", vocals, "--outdir", cdir,
+         "--dereverb", "--denoise", "--light"], cdir)
+    if not got:
+        status("ボーカルを整える部品が使えないため、そのまま変換します")
+        return vocals
+    if fingerprint:
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(want)
+        except Exception:
+            pass
+    return got
+
+
+def do_clean_material(wav, workdir, outdir, stem_name):
+    """項目1: 学習素材の自動クリーニング (デリバーブ+デノイズ、
+    モノラル化)。結果を outdir\\<stem>_clean.wav に出して DONE で返す。
+    元素材は変更しない。"""
+    status("素材をきれいにしています…（残響とノイズを取ります）")
+    progress(20)
+    cdir = os.path.join(workdir, "clean")
+    got = _run_clean_engine(
+        ["--input", wav, "--outdir", cdir,
+         "--mono", "--dereverb", "--denoise"], cdir)
+    if not got:
+        raise RuntimeError(
+            "クリーニングに失敗しました（部品が入っていないか、"
+            "処理でエラーが出ました）")
+    out = os.path.join(outdir, f"{stem_name}_clean.wav")
+    shutil.copy2(got, out)
+    progress(100)
+    done(out)
 
 
 def separate_stems(wav, workdir, shifts=1, fingerprint=""):
@@ -896,12 +966,81 @@ def level_rvc_vocal(converted_wav, workdir):
         return converted_wav
 
 
-def finish_rvc(converted_wav, accomp_wav, out_mix, out_solo, workdir):
+def gate_rvc_vocal(converted_wav, reference_wav, workdir):
+    """変換後ボーカルの無歌唱区間に残る定常ノイズを抑える。
+
+    RVC は元のボーカルが無音でも、変換後に小さな「ざー」という
+    ノイズを出すことがある。Roformer デノイズでも声の一部として
+    残る場合があるため、変換前のボーカルが鳴っている区間だけを
+    通すゲートを掛ける。判定区間は前後 0.35 秒広げ、開閉も
+    なめらかにして、息や語尾を切らないようにする。
+    判定できない場合は元の変換後ボーカルをそのまま返す。"""
+    if not reference_wav or not os.path.exists(reference_wav):
+        return converted_wav
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        ref, ref_sr = sf.read(reference_wav, dtype="float32",
+                              always_2d=True)
+        voc, sr = sf.read(converted_wav, dtype="float32",
+                          always_2d=True)
+        if not len(ref) or not len(voc) or ref_sr <= 0 or sr <= 0:
+            return converted_wav
+        if abs(len(ref) / ref_sr - len(voc) / sr) > 2.0:
+            return converted_wav
+
+        frame_sec = 0.005
+        ref_frame = max(1, int(ref_sr * frame_sec))
+        frames = len(ref) // ref_frame
+        if frames < 20:
+            return converted_wav
+        ref_frames = ref[:frames * ref_frame].reshape(
+            frames, ref_frame, ref.shape[1])
+        rms = np.sqrt(np.mean(ref_frames.astype(np.float64) ** 2,
+                              axis=(1, 2)))
+        del ref, ref_frames
+        active = (20.0 * np.log10(np.maximum(rms, 1e-9)) > -52.0)
+        if not active.any() or active.mean() > 0.98:
+            return converted_wav
+
+        radius = int(0.35 / frame_sec)
+        kernel = np.ones(radius * 2 + 1, dtype=np.float32)
+        target = (np.convolve(active.astype(np.float32), kernel,
+                              mode="same") > 0).astype(np.float64)
+        gain_frames = np.empty(frames, dtype=np.float64)
+        current = target[0]
+        attack = 1.0 - math.exp(-frame_sec / 0.03)
+        release = 1.0 - math.exp(-frame_sec / 0.18)
+        for i, wanted in enumerate(target):
+            alpha = attack if wanted > current else release
+            current += alpha * (wanted - current)
+            gain_frames[i] = current
+
+        centers = (np.arange(frames, dtype=np.float64) + 0.5) * frame_sec
+        sample_times = np.arange(len(voc), dtype=np.float64) / sr
+        gain = np.interp(sample_times, centers, gain_frames,
+                         left=gain_frames[0],
+                         right=gain_frames[-1]).astype(np.float32)
+        voc *= gain[:, None]
+        out_wav = os.path.join(workdir, "rvc_vocal_gated.wav")
+        sf.write(out_wav, voc, sr, subtype="PCM_16")
+        if not os.path.exists(out_wav) or os.path.getsize(out_wav) < 10000:
+            return converted_wav
+        status("歌っていない区間の変換ノイズを抑えました")
+        return out_wav
+    except Exception:
+        return converted_wav
+
+
+def finish_rvc(converted_wav, accomp_wav, out_mix, out_solo, workdir,
+               reference_wav=None):
     """RVC 方式の仕上げ: ミックス前にボーカルの音量を自動で整え
     (level_rvc_vocal)、承認済みレシピのまま、ボーカル 1.05 /
     伴奏 0.85 で合成しリミッタをかける。"""
     ff = ffmpeg_exe()
     converted_wav = level_rvc_vocal(converted_wav, workdir)
+    converted_wav = gate_rvc_vocal(converted_wav, reference_wav, workdir)
     encode_audio(converted_wav, out_solo)
     if accomp_wav and os.path.exists(accomp_wav):
         status("伴奏と合成しています…")
@@ -925,11 +1064,13 @@ def finish_rvc(converted_wav, accomp_wav, out_mix, out_solo, workdir):
 def do_zunda_rvc(wav, workdir, outdir, stem_name, fmt, shifts=1,
                  fingerprint="", vc_source="song", key_shift=0,
                  preview_sec=0, vc_trim=1, vc_clean=0, vc_keyauto=0,
-                 rvc_model=""):
-    """歌わせる (学習モデル RVC 方式): Demucs 分離 → RVC 推論 → 合成。
+                 rvc_model="", vc_preclean=0, accomp_key_mode="auto"):
+    """歌わせる (学習モデル RVC 方式): Roformer 分離 → RVC 推論 → 合成。
     vc_source="song": 元の曲を分離してボーカルだけ変換し伴奏と合成。
     vc_source="own": 自分の歌声の録音をそのまま変換 (分離なし)。
     vc_keyauto: 1 ならモデルの目標 F0 に音程を自動で合わせる。
+    accomp_key_mode: "auto" は必要に応じて伴奏も移調し、"keep" は
+    伴奏を原キーのままにする (声だけモデルの高さへ合わせる)。
     preview_sec>0: 冒頭だけ変換する試聴用 (作業フォルダを分ける)。"""
     models = list_rvc_models()
     if not models:
@@ -968,6 +1109,7 @@ def do_zunda_rvc(wav, workdir, outdir, stem_name, fmt, shifts=1,
                 shift = _rvc_shift(wav, model["target_f0"], key_shift)
         else:
             shift = key_shift
+        reference_wav = wav
         converted = run_rvc_infer(wav, workdir, model, shift,
                                   p_start=15, p_end=85)
         accomp = None
@@ -977,6 +1119,9 @@ def do_zunda_rvc(wav, workdir, outdir, stem_name, fmt, shifts=1,
         vocals, accomp = separate_stems(wav, workdir, shifts, fingerprint)
         if not os.path.exists(vocals) or not os.path.exists(accomp):
             raise RuntimeError("分離結果が見つかりませんでした")
+        reference_wav = vocals
+        if vc_preclean:
+            vocals = preclean_vocals(vocals, workdir, fingerprint)
         progress(35)
         shift, acc_shift = key_shift, 0
         if vc_keyauto:
@@ -986,6 +1131,10 @@ def do_zunda_rvc(wav, workdir, outdir, stem_name, fmt, shifts=1,
             except Exception:
                 shift, acc_shift = _rvc_shift(
                     vocals, model["target_f0"], key_shift), 0
+            if accomp_key_mode == "keep":
+                # 伴奏は原キー維持。声はモデルの高さへ合わせるため、
+                # 残差分だけ声と伴奏のキーがずれる場合がある。
+                acc_shift = 0
             if acc_shift:
                 # 伴奏の移調を先に試し、失敗したら従来動作
                 # (±12 クランプ＋伴奏無加工) にフォールバックする
@@ -1000,7 +1149,8 @@ def do_zunda_rvc(wav, workdir, outdir, stem_name, fmt, shifts=1,
         converted = run_rvc_infer(vocals, workdir, model, shift,
                                   p_start=40, p_end=85)
     progress(88)
-    finish_rvc(converted, accomp, out, solo, workdir)
+    finish_rvc(converted, accomp, out, solo, workdir,
+               reference_wav=reference_wav)
     progress(100)
     done(out)
     if preview_sec <= 0:
@@ -1637,7 +1787,7 @@ def main():
                     choices=["piano", "guitar", "score", "separate",
                              "preview", "render", "mix", "zunda", "shift",
                              "sep_preview", "probe", "vc_compare",
-                             "tts_rvc", "train_rvc"])
+                             "tts_rvc", "train_rvc", "clean_material"])
     ap.add_argument("--tone", default="grand_piano")
     ap.add_argument("--tempo", type=int, default=100)
     ap.add_argument("--key", type=int, default=0)
@@ -1649,6 +1799,11 @@ def main():
     ap.add_argument("--stems", type=int, default=2)
     ap.add_argument("--sep-engine", default="demucs",
                     choices=["demucs", "roformer"])
+    ap.add_argument("--sep-roformer-model",
+                    default="model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+    ap.add_argument("--vc-preclean", type=int, default=0)
+    ap.add_argument("--accomp-key-mode", default="auto",
+                    choices=["keep", "auto"])
     ap.add_argument("--midi")
     ap.add_argument("--out")
     ap.add_argument("--maxsec", type=int, default=0)
@@ -1680,8 +1835,14 @@ def main():
     ap.add_argument("--avol", type=int, default=100)
     ap.add_argument("--base")
     args = ap.parse_args()
-    global SEP_ENGINE
-    SEP_ENGINE = args.sep_engine
+    global SEP_ENGINE, SEP_ROFORMER_MODEL
+    # 分離は高精度・高品質 (BS-Roformer ep_317) に固定する。
+    # 旧UIや旧プリセット由来の引数が来ても標準分離へ戻さない。
+    args.shifts = 4
+    args.stems = 2
+    args.key = 0
+    SEP_ENGINE = "roformer"
+    SEP_ROFORMER_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
 
     try:
         # v1.3.0 で廃止したモード (ピアノ化・ギター化・楽譜化と、その
@@ -1724,7 +1885,9 @@ def main():
         os.makedirs(workdir, exist_ok=True)
         wav = extract_audio(args.input, workdir)
         fingerprint = _fingerprint(args.input)
-        if args.mode == "separate":
+        if args.mode == "clean_material":
+            do_clean_material(wav, workdir, args.outdir, stem_name)
+        elif args.mode == "separate":
             do_separate(wav, workdir, args.outdir, stem_name, args.format,
                         args.shifts, fingerprint, stems=args.stems)
         elif args.mode == "zunda":
@@ -1744,7 +1907,9 @@ def main():
                              vc_trim=args.vc_trim,
                              vc_clean=args.vc_clean,
                              vc_keyauto=args.vc_keyauto,
-                             rvc_model=args.rvc_model or "")
+                             rvc_model=args.rvc_model or "",
+                             vc_preclean=args.vc_preclean,
+                             accomp_key_mode=args.accomp_key_mode)
             else:
                 do_zunda_vc(wav, workdir, args.outdir, stem_name,
                             args.format, args.shifts,
