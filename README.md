@@ -9,9 +9,11 @@ MODメニュー風の画面から、少ないステップで操作できます�
 
 ## 体験デモ
 
-**[▶ ブラウザで触れる体験デモ](https://aron4ron.github.io/VOXFORGE/)**
+<p align="center">
+  <a href="https://aron4ron.github.io/VOXFORGE/"><img src="images/demo.gif" width="420" alt="VOXFORGE 体験デモ"></a>
+</p>
 
-メニューや設定の操作感を、インストール前にブラウザで試せます（実際の変換は行われません）。
+画面をクリックすると、メニューや設定を実際に触れる体験デモが開きます（実際の変換は行われません）。
 
 ## できること
 
