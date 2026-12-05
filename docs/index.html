@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VOXFORGE 体験デモ</title>
+<style>
+  :root{ --accent:#19d3da; --panel:rgba(38,44,54,.94); --panel2:rgba(52,60,72,.9);
+         --text:#f2f5f8; --sub:#9fb0c0; --line:rgba(255,255,255,.09); }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent}
+  body{margin:0; min-height:100vh; font-family:"Segoe UI","Hiragino Sans","Noto Sans JP",sans-serif;
+       background:radial-gradient(900px 600px at 50% -10%,#233447 0%,#10161f 55%,#0a0e14 100%);
+       color:var(--text); display:flex; flex-direction:column; align-items:center; padding:26px 12px 40px}
+  h1{font-size:26px; letter-spacing:.14em; margin:4px 0 2px}
+  .lead{color:var(--sub); font-size:13px; margin:0 0 18px; text-align:center; line-height:1.7}
+  .lead a{color:var(--accent)}
+  #menu{width:min(620px,96vw); background:var(--panel); border:1px solid var(--line);
+        border-radius:8px; box-shadow:0 24px 60px rgba(0,0,0,.55); overflow:hidden}
+  #titlebar{display:flex; align-items:center; gap:8px; padding:9px 12px;
+            background:rgba(0,0,0,.28); border-bottom:1px solid var(--line); font-size:13px}
+  #titlebar b{letter-spacing:.1em}
+  #titlebar .ver{color:var(--sub); font-size:11px}
+  #titlebar .sp{flex:1}
+  .winbtn{width:26px;height:20px;border:1px solid var(--line);background:transparent;color:var(--text);
+          border-radius:4px;cursor:pointer;font-size:12px;line-height:1}
+  #body{display:flex; min-height:520px}
+  #side{width:158px; flex:none; border-right:1px solid var(--line); padding:12px 8px; background:rgba(0,0,0,.16)}
+  #side .cap{font-size:10px; letter-spacing:.22em; color:var(--sub); margin:2px 8px 10px}
+  .cat{display:block; width:100%; text-align:left; padding:10px 10px; margin:2px 0; border:0; border-radius:5px;
+       background:transparent; color:var(--text); font-size:13.5px; cursor:pointer}
+  .cat:hover{background:rgba(255,255,255,.06)}
+  .cat.on{background:var(--accent); color:#062a2c; font-weight:700}
+  #main{flex:1; padding:16px 18px 20px; min-width:0}
+  .pane{display:none} .pane.on{display:block}
+  .pane h2{font-size:16px; margin:0 0 4px}
+  .pane .desc{color:var(--sub); font-size:12px; margin:0 0 14px; line-height:1.6}
+  .drop{border:1.5px dashed rgba(255,255,255,.25); border-radius:7px; padding:20px 12px; text-align:center;
+        color:var(--sub); font-size:13px; margin-bottom:14px; cursor:pointer; background:rgba(255,255,255,.02)}
+  .drop:hover{border-color:var(--accent); color:var(--text)}
+  .row{display:flex; align-items:center; gap:8px; margin:12px 0; flex-wrap:wrap}
+  .row .lab{width:118px; flex:none; font-size:12.5px; color:var(--sub)}
+  .chip{padding:6px 14px; border-radius:5px; border:1px solid var(--line); background:var(--panel2);
+        color:var(--text); font-size:12.5px; cursor:pointer}
+  .chip.on{background:var(--accent); color:#062a2c; font-weight:700; border-color:transparent}
+  select,input[type=text]{background:var(--panel2); color:var(--text); border:1px solid var(--line);
+        border-radius:5px; padding:7px 9px; font-size:13px; max-width:100%}
+  input[type=range]{flex:1; min-width:110px; accent-color:var(--accent)}
+  .val{width:52px; text-align:right; font-size:12.5px; color:var(--sub); font-variant-numeric:tabular-nums}
+  .toggle{width:46px;height:24px;border-radius:12px;border:1px solid var(--line);background:rgba(255,255,255,.08);
+          position:relative;cursor:pointer;flex:none;padding:0}
+  .toggle::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;
+          background:#cfd8e0;transition:.15s}
+  .toggle.on{background:var(--accent)} .toggle.on::after{left:24px;background:#062a2c}
+  .big{display:block;width:100%;padding:13px;margin-top:18px;border:0;border-radius:6px;cursor:pointer;
+       background:var(--accent);color:#062a2c;font-size:15px;font-weight:700}
+  .big:active{transform:translateY(1px)}
+  .sub-btn{display:block;width:100%;padding:10px;margin-top:9px;border:1px solid var(--line);border-radius:6px;
+       background:transparent;color:var(--text);font-size:13px;cursor:pointer}
+  #status{margin-top:14px; font-size:12.5px; color:var(--sub); min-height:18px}
+  #barwrap{height:7px;border-radius:4px;background:rgba(255,255,255,.09);margin-top:8px;overflow:hidden;display:none}
+  #bar{height:100%;width:0;background:var(--accent);transition:width .25s}
+  .note{margin-top:16px;font-size:11.5px;color:var(--sub);line-height:1.7}
+  input[type=color]{width:46px;height:30px;border:1px solid var(--line);border-radius:5px;background:transparent;padding:2px;cursor:pointer}
+  @media (max-width:520px){ #side{width:112px} .cat{font-size:12.5px;padding:9px 7px}
+    .row .lab{width:96px} #main{padding:14px 12px 18px} }
+</style>
+</head>
+<body>
+<h1>VOXFORGE</h1>
+<p class="lead">ブラウザで触れる体験デモです。メニューや設定を自由に操作してみてください。<br>
+実際の変換は行われません。本体は <a href="https://github.com/aron4ron/VOXFORGE/releases">Releases</a> からダウンロードできます。</p>
+
+<div id="menu">
+  <div id="titlebar"><b>VOXFORGE</b><span class="ver">体験デモ</span><span class="sp"></span>
+    <button class="winbtn" id="minbtn" title="最小化">－</button><button class="winbtn" id="closebtn" title="閉じる">✕</button></div>
+  <div id="body">
+    <nav id="side">
+      <div class="cap">CATEGORIES</div>
+      <button class="cat on" data-pane="separate">音声分離</button>
+      <button class="cat" data-pane="sing">歌わせる</button>
+      <button class="cat" data-pane="train">声モデル学習</button>
+      <button class="cat" data-pane="realtime">リアルタイム変換</button>
+      <button class="cat" data-pane="record">録音</button>
+      <button class="cat" data-pane="settings">設定</button>
+    </nav>
+    <div id="main">
+
+      <section class="pane on" id="pane-separate">
+        <h2>音声分離</h2>
+        <p class="desc">BS-Roformer ep_317 で、歌声と伴奏に高精度で分離します。</p>
+        <div class="drop" data-drop>音楽・動画ファイルをここにドロップ<br>（MP3 / WAV / MP4 など）</div>
+        <div class="row"><span class="lab">保存形式</span>
+          <span class="chips"><button class="chip on">MP3</button><button class="chip">WAV</button><button class="chip">FLAC</button></span></div>
+        <button class="big" data-run="分離">分離する</button>
+        <button class="sub-btn" data-queue>キューに追加</button>
+      </section>
+
+      <section class="pane" id="pane-sing">
+        <h2>歌わせる（RVC）</h2>
+        <p class="desc">歌声を、学習した声モデルに変換します。声のキーは自動で合わせます。</p>
+        <div class="drop" data-drop>音楽・動画ファイルをここにドロップ<br>（MP3 / WAV / MP4 など）</div>
+        <div class="row"><span class="lab">学習モデル</span>
+          <select id="sing-model"><option>モデルA</option><option>モデルB</option><option>モデルC</option></select></div>
+        <div class="row"><span class="lab">伴奏の原キー</span>
+          <span class="chips"><button class="chip on">維持</button><button class="chip">オート</button></span></div>
+        <div class="row"><span class="lab">保存形式</span>
+          <span class="chips"><button class="chip on">MP3</button><button class="chip">WAV</button><button class="chip">FLAC</button></span></div>
+        <button class="big" data-run="変換">歌わせる</button>
+        <button class="sub-btn" data-queue>キューに追加</button>
+      </section>
+
+      <section class="pane" id="pane-train">
+        <h2>声モデル学習</h2>
+        <p class="desc">音声素材から RVC の声モデルをアプリ内で学習できます。</p>
+        <div class="drop" data-drop>学習素材の音声ファイルをここにドロップ</div>
+        <div class="row"><span class="lab">モデル名</span>
+          <input type="text" id="train-name" placeholder="例：my_voice" size="18"></div>
+        <div class="row"><span class="lab">性別</span>
+          <span class="chips"><button class="chip on">女性</button><button class="chip">男性</button></span></div>
+        <div class="row"><span class="lab">学習の長さ</span>
+          <span class="chips"><button class="chip on">100</button><button class="chip">150</button></span></div>
+        <button class="big" data-run="学習">学習を開始</button>
+        <button class="sub-btn" data-queue>キューに追加</button>
+      </section>
+
+      <section class="pane" id="pane-realtime">
+        <h2>リアルタイム変換</h2>
+        <p class="desc">マイクや指定アプリの音声を、その場で別の声に変換します。</p>
+        <div class="row"><span class="lab">入力元</span>
+          <span class="chips"><button class="chip on">マイク</button><button class="chip">アプリ</button></span></div>
+        <div class="row"><span class="lab">学習モデル</span>
+          <select><option>モデルA</option><option>モデルB</option><option>モデルC</option></select></div>
+        <div class="row"><span class="lab">ピッチ</span>
+          <input type="range" min="-12" max="12" step="1" value="0" data-val><span class="val">0</span></div>
+        <div class="row"><span class="lab">Index率</span>
+          <input type="range" min="0" max="1" step="0.05" value="0.75" data-val><span class="val">0.75</span></div>
+        <div class="row"><span class="lab">Protect</span>
+          <input type="range" min="0" max="0.5" step="0.05" value="0.33" data-val><span class="val">0.33</span></div>
+        <div class="row"><span class="lab">入力音量</span>
+          <input type="range" min="-20" max="20" step="1" value="0" data-val data-unit=" dB"><span class="val">0 dB</span></div>
+        <div class="row"><span class="lab">リバーブ</span><button class="toggle" aria-label="リバーブ"></button>
+          <span class="lab" style="width:auto">雑音除去</span><button class="toggle on" aria-label="雑音除去"></button></div>
+        <button class="big" id="rt-btn">変換を開始</button>
+      </section>
+
+      <section class="pane" id="pane-record">
+        <h2>録音</h2>
+        <p class="desc">マイクまたは指定アプリの音声を、そのまま保存できます。学習素材づくりにも使えます。</p>
+        <div class="row"><span class="lab">入力元</span>
+          <span class="chips"><button class="chip on">マイク</button><button class="chip">アプリ</button></span></div>
+        <div class="row"><span class="lab">保存形式</span>
+          <span class="chips"><button class="chip on">WAV</button><button class="chip">MP3</button><button class="chip">FLAC</button></span></div>
+        <button class="big" id="rec-btn">録音を開始</button>
+      </section>
+
+      <section class="pane" id="pane-settings">
+        <h2>設定</h2>
+        <p class="desc">見た目や処理のしかたを変更できます。このデモでは透明度とボタンの色がその場で反映されます。</p>
+        <div class="row"><span class="lab">透明度</span>
+          <input type="range" id="opacity" min="55" max="100" step="1" value="100" data-val data-unit="%"><span class="val">100%</span></div>
+        <div class="row"><span class="lab">ボタンの色</span>
+          <input type="color" id="accent" value="#19d3da"></div>
+        <div class="row"><span class="lab">最前面に表示</span><button class="toggle" aria-label="最前面に表示"></button></div>
+        <div class="row"><span class="lab">処理デバイス</span>
+          <span class="chips"><button class="chip on">GPU</button><button class="chip">CPU</button></span></div>
+        <div class="row"><span class="lab">更新通知</span><button class="toggle on" aria-label="更新通知"></button></div>
+        <button class="sub-btn" id="setup-btn">追加セットアップ</button>
+        <button class="sub-btn" id="report-btn">エラーレポート・改善要望を送る</button>
+      </section>
+
+      <div id="status"></div>
+      <div id="barwrap"><div id="bar"></div></div>
+      <p class="note">※ これは操作感を試すためのデモ画面です。ファイルの変換・学習・録音は行われません。</p>
+    </div>
+  </div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+const status=$('#status'), barwrap=$('#barwrap'), bar=$('#bar');
+let timer=null;
+function say(t){ status.textContent=t; }
+$$('.cat').forEach(b=>b.onclick=()=>{
+  $$('.cat').forEach(x=>x.classList.toggle('on',x===b));
+  $$('.pane').forEach(p=>p.classList.toggle('on',p.id==='pane-'+b.dataset.pane));
+  say('');
+});
+$$('.chips').forEach(g=>g.addEventListener('click',e=>{
+  if(!e.target.classList.contains('chip'))return;
+  [...g.children].forEach(c=>c.classList.toggle('on',c===e.target));
+}));
+$$('.toggle').forEach(t=>t.onclick=()=>t.classList.toggle('on'));
+$$('input[type=range][data-val]').forEach(r=>{
+  const out=r.parentElement.querySelector('.val');
+  r.oninput=()=>{ out.textContent=r.value+(r.dataset.unit||''); };
+});
+$$('[data-drop]').forEach(d=>d.onclick=()=>say('デモなのでファイルは受け取りません。本体ではここにドロップするだけです。'));
+function fakeRun(label){
+  clearInterval(timer); barwrap.style.display='block'; let p=0; bar.style.width='0%';
+  say(label+'中…（デモ）');
+  timer=setInterval(()=>{ p+=Math.random()*16+6;
+    if(p>=100){ p=100; clearInterval(timer);
+      say(label+'が完了しました（デモ）。本体では出力フォルダに保存されます。'); }
+    bar.style.width=p+'%';
+  },260);
+}
+$$('[data-run]').forEach(b=>b.onclick=()=>fakeRun(b.dataset.run));
+$$('[data-queue]').forEach(b=>b.onclick=()=>say('キューに追加しました（デモ）。分離・歌わせる・学習を順番に自動実行できます。'));
+let rt=false;
+$('#rt-btn').onclick=e=>{ rt=!rt; e.target.textContent=rt?'変換を停止':'変換を開始';
+  say(rt?'リアルタイム変換中（デモ）。変換中もモデルや入出力を切り替えられます。':'変換を停止しました（デモ）。'); };
+let rec=false, recTimer=null, sec=0;
+$('#rec-btn').onclick=e=>{ rec=!rec;
+  if(rec){ sec=0; e.target.textContent='録音を停止';
+    recTimer=setInterval(()=>{ sec++;
+      say('録音中（デモ） '+String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0')); },1000);
+    say('録音中（デモ） 00:00');
+  }else{ clearInterval(recTimer); e.target.textContent='録音を開始';
+    say('録音を保存しました（デモ）。'); } };
+$('#opacity').addEventListener('input',e=>{ $('#menu').style.opacity=e.target.value/100; });
+$('#accent').addEventListener('input',e=>{
+  document.documentElement.style.setProperty('--accent',e.target.value); });
+$('#setup-btn').onclick=()=>say('本体では、ここから機能（エンジン類）を追加で入れられます。');
+$('#report-btn').onclick=()=>say('本体では、ここから作者へレポートや改善要望を送れます。');
+$('#minbtn').onclick=()=>say('デモなので最小化はしません。');
+$('#closebtn').onclick=()=>say('デモなので閉じません。気に入ったら本体をどうぞ。');
+</script>
+</body>
+</html>
