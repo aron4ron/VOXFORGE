@@ -98,6 +98,21 @@ def run(cmd, **kw):
                           encoding="utf-8", errors="replace", **kw)
 
 
+def unique_out_paths(paths):
+    """出力先が既にあれば上書きせず、末尾に _2, _3… を付けた名前を返す。
+    複数ファイル (合成+ボーカル等) は同じ番号で揃える。"""
+    paths = list(paths)
+    def with_n(path, n):
+        if n == 1:
+            return path
+        root, ext = os.path.splitext(path)
+        return f"{root}_{n}{ext}"
+    n = 1
+    while any(os.path.exists(with_n(x, n)) for x in paths):
+        n += 1
+    return [with_n(x, n) for x in paths]
+
+
 def extract_audio(src, workdir):
     """入力ファイル (音楽/動画) から WAV を取り出す。"""
     status("音声を取り出しています…")
@@ -253,7 +268,8 @@ def do_clean_material(wav, workdir, outdir, stem_name):
         raise RuntimeError(
             "クリーニングに失敗しました（部品が入っていないか、"
             "処理でエラーが出ました）")
-    out = os.path.join(outdir, f"{stem_name}_clean.wav")
+    out = unique_out_paths(
+        [os.path.join(outdir, f"{stem_name}_clean.wav")])[0]
     shutil.copy2(got, out)
     progress(100)
     done(out)
@@ -408,8 +424,9 @@ def do_zunda(wav, workdir, outdir, stem_name, fmt, shifts=1,
                 lyrics_text = t
         except Exception:
             pass
-    out = os.path.join(outdir, f"{stem_name}_ずんだもん.{fmt}")
-    solo = os.path.join(outdir, f"{stem_name}_ずんだもんボーカル.{fmt}")
+    out, solo = unique_out_paths([
+        os.path.join(outdir, f"{stem_name}_ずんだもん.{fmt}"),
+        os.path.join(outdir, f"{stem_name}_ずんだもんボーカル.{fmt}")])
     zunda.make_zundamon(vocals, accomp, out, solo_mp3=solo,
                         style_key=style_key, lyrics_text=lyrics_text,
                         whisper=whisper)
@@ -656,8 +673,9 @@ def do_zunda_vc(wav, workdir, outdir, stem_name, fmt, shifts=1,
     name = safe_stem(vc_name) if vc_name and vc_name.strip() \
         else "ずんだもん"
     suffix = "_プレビュー" if preview_sec > 0 else ""
-    out = os.path.join(outdir, f"{stem_name}_{name}{suffix}.{fmt}")
-    solo = os.path.join(outdir, f"{stem_name}_{name}ボーカル{suffix}.{fmt}")
+    out, solo = unique_out_paths([
+        os.path.join(outdir, f"{stem_name}_{name}{suffix}.{fmt}"),
+        os.path.join(outdir, f"{stem_name}_{name}ボーカル{suffix}.{fmt}")])
     if preview_sec > 0:
         pv = os.path.join(workdir, "vc_preview")
         os.makedirs(pv, exist_ok=True)
@@ -1081,8 +1099,9 @@ def do_zunda_rvc(wav, workdir, outdir, stem_name, fmt, shifts=1,
     disp = model["name"]
     name = safe_stem(disp)
     suffix = "_プレビュー" if preview_sec > 0 else ""
-    out = os.path.join(outdir, f"{stem_name}_{name}{suffix}.{fmt}")
-    solo = os.path.join(outdir, f"{stem_name}_{name}ボーカル{suffix}.{fmt}")
+    out, solo = unique_out_paths([
+        os.path.join(outdir, f"{stem_name}_{name}{suffix}.{fmt}"),
+        os.path.join(outdir, f"{stem_name}_{name}ボーカル{suffix}.{fmt}")])
     if preview_sec > 0:
         pv = os.path.join(workdir, "rvc_preview")
         os.makedirs(pv, exist_ok=True)
@@ -1668,7 +1687,8 @@ def do_vc_compare(wav, workdir, outdir, stem_name, fmt, args):
             src_vocal, cmpdir, semi_tone_shift=shift,
             p_start=p0, p_end=p1, target_ref=target_ref,
             diffusion_steps=steps)
-        out = os.path.join(outdir, f"{stem_name}_{name}_聴き比べ.{fmt}")
+        out = unique_out_paths([os.path.join(
+            outdir, f"{stem_name}_{name}_聴き比べ.{fmt}")])[0]
         solo_tmp = os.path.join(cmpdir, f"compare_solo_{i}.wav")
         voiceconv.finish(converted, accomp, out, solo_tmp, cmpdir,
                          source_wav=src_vocal)
@@ -1691,10 +1711,12 @@ def do_separate(wav, workdir, outdir, stem_name, fmt, shifts=1,
         vocals, accomp = separate_stems(wav, workdir, shifts, fingerprint)
         pairs = ((vocals, "ボーカル"), (accomp, "伴奏"))
     progress(85)
-    for src, label in pairs:
-        if not os.path.exists(src):
-            continue
-        dst = os.path.join(outdir, f"{stem_name}_{label}.{fmt}")
+    pairs = [(src, label) for src, label in pairs
+             if os.path.exists(src)]
+    dsts = unique_out_paths([
+        os.path.join(outdir, f"{stem_name}_{label}.{fmt}")
+        for _src, label in pairs])
+    for (src, _label), dst in zip(pairs, dsts):
         encode_audio(src, dst)
         results.append(dst)
     if not results:
