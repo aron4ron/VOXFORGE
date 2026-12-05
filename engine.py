@@ -221,15 +221,26 @@ def _run_clean_engine(cli_args, outdir):
     return None
 
 
+def _wav_rms_db(path):
+    try:
+        import numpy as np
+        import soundfile as sf
+        data, _sr = sf.read(path, always_2d=True)
+        rms = float(np.sqrt(np.mean(np.square(data))))
+        return 20 * math.log10(rms + 1e-12)
+    except Exception:
+        return None
+
+
 def preclean_vocals(vocals, workdir, fingerprint=""):
     """項目7: 分離したボーカルにデリバーブ (弱め) + 軽いデノイズを
     掛けてから RVC に渡す。結果は workdir\\preclean にキャッシュする
-    (marker に fingerprint + ":preclean1")。部品が無い・失敗した場合は
+    (marker に fingerprint + ":preclean2")。部品が無い・失敗した場合は
     変換自体は止めず、元のボーカルをそのまま返す。"""
     cdir = os.path.join(workdir, "preclean")
     cleaned = os.path.join(cdir, "cleaned.wav")
     marker = os.path.join(cdir, "source.txt")
-    want = fingerprint + ":preclean1"
+    want = fingerprint + ":preclean2"
     if fingerprint and os.path.exists(cleaned) \
             and os.path.exists(marker):
         try:
@@ -244,6 +255,14 @@ def preclean_vocals(vocals, workdir, fingerprint=""):
          "--dereverb", "--denoise", "--light"], cdir)
     if not got:
         status("ボーカルを整える部品が使えないため、そのまま変換します")
+        return vocals
+    # 誤ったステムを掴むと cleaned がほぼ無音になり、RVC が
+    # ノイズだらけの声を作る。極端に小さい場合は元に戻す。
+    src_db = _wav_rms_db(vocals)
+    got_db = _wav_rms_db(got)
+    if src_db is not None and got_db is not None \
+            and got_db < src_db - 25:
+        status("ボーカルを整えた結果が小さすぎるため、そのまま変換します")
         return vocals
     if fingerprint:
         try:
@@ -268,6 +287,13 @@ def do_clean_material(wav, workdir, outdir, stem_name):
         raise RuntimeError(
             "クリーニングに失敗しました（部品が入っていないか、"
             "処理でエラーが出ました）")
+    src_db = _wav_rms_db(wav)
+    got_db = _wav_rms_db(got)
+    if src_db is not None and got_db is not None \
+            and got_db < src_db - 25:
+        raise RuntimeError(
+            "クリーニング結果が小さすぎるため中止しました"
+            "（元素材で学習してください）")
     out = unique_out_paths(
         [os.path.join(outdir, f"{stem_name}_clean.wav")])[0]
     shutil.copy2(got, out)
