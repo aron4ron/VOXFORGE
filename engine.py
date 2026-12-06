@@ -113,16 +113,35 @@ def unique_out_paths(paths):
     return [with_n(x, n) for x in paths]
 
 
+BAD_INPUT_MSG = (
+    "素材ファイルを開けませんでした。ファイルが壊れているか、"
+    "ダウンロードが途中で止まっているか、対応していない形式の"
+    "可能性があります。別のファイルで試すか、WAV/MP3に"
+    "変換し直してください")
+
+
+def _check_input_file(path):
+    """開けない・極端に小さい素材を、分かりやすい文面で止める。"""
+    try:
+        if os.path.getsize(path) < 1024:
+            raise RuntimeError(BAD_INPUT_MSG)
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+
 def extract_audio(src, workdir):
     """入力ファイル (音楽/動画) から WAV を取り出す。"""
     status("音声を取り出しています…")
     progress(5)
     out = os.path.join(workdir, "input.wav")
     ff = ffmpeg_exe()
+    _check_input_file(src)
     r = run([ff, "-y", "-v", "error", "-i", src, "-vn",
              "-ac", "2", "-ar", "44100", out])
     if r.returncode != 0 or not os.path.exists(out):
-        raise RuntimeError("音声の取り出しに失敗しました: " + (r.stderr or "")[-300:])
+        raise RuntimeError(BAD_INPUT_MSG)
     progress(15)
     return out
 
@@ -1527,11 +1546,11 @@ def do_train_rvc(args):
     status("素材を整えています…")
     progress(2)
     raw_wav = os.path.join(workdir, "train_src.wav")
+    _check_input_file(args.input)
     r = run([ffmpeg_exe(), "-y", "-v", "error", "-i", args.input,
              "-vn", "-ac", "1", "-ar", "40000", raw_wav])
     if r.returncode != 0 or not os.path.exists(raw_wav):
-        raise RuntimeError("素材の音声を取り出せませんでした: "
-                           + (r.stderr or "")[-300:])
+        raise RuntimeError(BAD_INPUT_MSG)
     if os.path.isdir(dataset_dir):
         shutil.rmtree(dataset_dir, ignore_errors=True)
     os.makedirs(dataset_dir, exist_ok=True)
