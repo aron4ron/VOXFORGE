@@ -54,7 +54,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.7.3"
+APP_VERSION = "2.7.4"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -408,6 +408,9 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.7.4", [
+        "素材ファイルが壊れていたり対応していない形式だったときに、英語のエラーではなく理由と対処法を表示するようにしました",
+    ]),
     ("2.7.3", [
         "ファイル選択やメッセージのアイコンを新しいものにしました",
         "メッセージや確認の表示を、ツールのデザインに合わせて中央に小さく表示するようにしました",
