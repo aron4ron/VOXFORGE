@@ -4,6 +4,7 @@
 大きな文字・高コントラスト・少ないステップを優先した画面。
 変換処理は engine.py を venv の Python でサブプロセス実行する。
 """
+import array
 import datetime
 import glob
 import hashlib
@@ -54,7 +55,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.7.4"
+APP_VERSION = "2.8.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -222,6 +223,13 @@ if THEME == "mod":
     STATUS_RED = "#FF5252"
     SEL_BG = "#0D3A47"
 
+# カット編集の波形マーカー (2026-12-13 Suzu 依頼):
+# 追加済み区間は紫の枠、再生位置は赤ラインで示す。
+CUT_SEG_PURPLE = "#B388FF"   # 追加済み区間の枠
+CUT_SEG_FILL = "#7C3AED"     # 枠内の薄い紫 (stipple で薄く)
+CUT_SEG_LABEL = "#E9D5FF"    # 区間番号
+CUT_PLAY_RED = "#FF3B30"     # 再生位置の赤ライン
+
 # v2.6.0: 見た目カスタマイズ (設定で変更可)。ACCENT_TEXT は水色など
 # 明るいボタン色に対する黒系の文字色。既定値は MOD テーマの色。
 ACCENT_TEXT = "#04222B"
@@ -274,6 +282,7 @@ MODES = [
     ("train", "声のモデルを学習する", "録音から声のモデルを作る"),
     ("realtime", "リアルタイム変換", "マイクの声をその場で変換"),
     ("record", "録音", "入力した音声をそのまま保存"),
+    ("cut", "カット編集", "使いたい部分だけ繋げる"),
 ]
 # ウィンドウの高さ。文字 1.0倍固定で
 # 実測した必要高さ: 分離 723 / 歌わせる RVC 863 / 歌わせる Seed-VC 914
@@ -295,6 +304,444 @@ BUILTIN_REFS_DIR = os.path.join(BASE, "builtin_refs")
 # 内蔵ボイスの表示順 (ファイル名の stem と一致させる)
 BUILTIN_REF_ORDER = ["四国めたん", "春日部つむぎ", "雨晴はう", "波音リツ",
                      "冥鳴ひまり", "九州そら", "青山龍星"]
+
+
+# --- カット編集 (2026-12-13 Suzu 依頼) の純粋ロジック ---
+# GUI から切り離して単体テストできる形にしておく。
+# 無音判定は engine.py の素材クリーニングで実証済みの値を使う:
+# 20ms フレーム / しきい値 = clamp(ピークdB-42, -60, -38) /
+# 0.4秒以下の間はつなぐ / 前後 0.12秒パディング / 0.6秒未満は捨てる。
+_CUT_SENS_OFFSET = {"weak": 48.0, "normal": 42.0, "strong": 36.0}
+
+
+def _cut_fmt_time(sec):
+    # 秒 -> "1:23.4" (1時間以上は "1:02:03.4")
+    try:
+        sec = max(0.0, float(sec))
+    except Exception:
+        sec = 0.0
+    tenths = int(round(sec * 10))
+    h, rem = divmod(tenths, 36000)
+    m, rem = divmod(rem, 600)
+    s, t = divmod(rem, 10)
+    if h:
+        return f"{h}:{m:02d}:{s:02d}.{t}"
+    return f"{m}:{s:02d}.{t}"
+
+
+def _cut_fmt_total(sec):
+    # 秒 -> "3分25秒" / "1時間2分3秒" / "25秒"
+    try:
+        total = int(round(max(0.0, float(sec))))
+    except Exception:
+        total = 0
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}時間{m}分{s}秒"
+    if m:
+        return f"{m}分{s}秒"
+    return f"{s}秒"
+
+
+def _cut_parse_time(text):
+    # "83.5" / "1:23.5" / "1:02:03" を秒に。読めなければ None。
+    if text is None:
+        return None
+    t = str(text).strip().replace("：", ":").replace("秒", "")
+    if not t:
+        return None
+    parts = t.split(":")
+    if len(parts) > 3:
+        return None
+    try:
+        vals = [float(p) for p in parts]
+    except Exception:
+        return None
+    if any(v < 0 for v in vals):
+        return None
+    if len(vals) >= 2 and vals[-1] >= 60:
+        return None
+    if len(vals) == 3 and vals[1] >= 60:
+        return None
+    sec = 0.0
+    for v in vals:
+        sec = sec * 60.0 + v
+    return sec
+
+
+def _cut_detect_voiced_db(frame_db, peak_db, sens="normal",
+                          frame_sec=0.02):
+    # フレームごとの RMS dB (フルスケール基準) から声のある区間を返す。
+    # sens: weak=弱め (多めに残す) / normal=標準 / strong=強め (多めに切る)
+    offset = _CUT_SENS_OFFSET.get(str(sens), 42.0)
+    thr = max(-60.0, min(-38.0, float(peak_db) - offset))
+    segs = []
+    start = None
+    for i, db in enumerate(frame_db):
+        if db > thr and start is None:
+            start = i
+        elif db <= thr and start is not None:
+            segs.append([start, i])
+            start = None
+    if start is not None:
+        segs.append([start, len(frame_db)])
+    if not segs:
+        return []
+    gap_f = int(round(0.4 / frame_sec))
+    pad_f = int(round(0.12 / frame_sec))
+    min_f = int(round(0.6 / frame_sec))
+    merged = [segs[0]]
+    for s in segs[1:]:
+        if s[0] - merged[-1][1] <= gap_f:
+            merged[-1][1] = s[1]
+        else:
+            merged.append(s)
+    out = []
+    n = len(frame_db)
+    for s, e in merged:
+        if e - s < min_f:
+            continue
+        out.append((round(max(0, s - pad_f) * frame_sec, 3),
+                    round(min(n, e + pad_f) * frame_sec, 3)))
+    return out
+
+
+def _cut_frame_db(samples, sr):
+    # int16 サンプル列 (または -1..1 の float 列) から
+    # (フレームRMS dBリスト, ピークdB) を作る。20ms フレーム。
+    frame = max(1, int(sr * 0.02))
+    n = len(samples) // frame
+    if n <= 0:
+        return [], -120.0
+    peak = 0.0
+    for v in samples:
+        av = abs(float(v))
+        if av > peak:
+            peak = av
+    scale = 32768.0 if peak > 1.5 else 1.0
+    if peak <= 1e-9:
+        return [-120.0] * n, -120.0
+    peak_db = 20.0 * math.log10(peak / scale + 1e-12)
+    dbs = []
+    for i in range(n):
+        seg = samples[i * frame:(i + 1) * frame]
+        acc = 0.0
+        for v in seg:
+            fv = float(v) / scale
+            acc += fv * fv
+        rms = math.sqrt(acc / max(1, len(seg)) + 1e-12)
+        dbs.append(20.0 * math.log10(rms + 1e-9))
+    return dbs, peak_db
+
+
+def _cut_detect_voiced(samples, sr, sens="normal"):
+    # サンプル列から声のある区間 [(開始秒, 終了秒), ...] を返す。
+    if not samples or not sr:
+        return []
+    dbs, peak_db = _cut_frame_db(samples, sr)
+    if not dbs or peak_db <= -119.0:
+        return []
+    return _cut_detect_voiced_db(dbs, peak_db, sens)
+
+
+def _cut_export_cmd(ffmpeg, segments, gap, fmt, out_path,
+                    mono=False, fade=0.008, filter_script=None):
+    # segments: [{"path":..., "start":秒, "end":秒}, ...] を繋ぐ
+    # ffmpeg コマンド (リスト) を組み立てる。gap は区間間の無音秒。
+    inputs = []
+    index_of = {}
+    for seg in segments:
+        # 分離トラックの区間は audio_path (ボーカル/伴奏wav) を使う
+        p = seg.get("audio_path") or seg["path"]
+        if p not in index_of:
+            index_of[p] = len(inputs)
+            inputs.append(p)
+    parts = []
+    labels = []
+    for i, seg in enumerate(segments):
+        if i > 0 and gap and float(gap) > 0:
+            gl = f"gap{i}"
+            parts.append(
+                f"anullsrc=r=44100:cl={'mono' if mono else 'stereo'},"
+                f"atrim=0:{float(gap):.3f},"
+                f"asetpts=PTS-STARTPTS[{gl}]")
+            labels.append(f"[{gl}]")
+        lab = f"seg{i}"
+        dur = max(0.0, float(seg["end"]) - float(seg["start"]))
+        extra = ""
+        gain = seg.get("gain_db")
+        if gain:
+            extra += f",volume={float(gain):.2f}dB"
+        # 繋ぎ目のプチッという音を防ぐマイクロフェード (8ms)
+        if fade and dur > fade * 3:
+            extra += (f",afade=t=in:st=0:d={fade:.3f}"
+                      f",afade=t=out:st={dur - fade:.3f}:d={fade:.3f}")
+        layout = "mono" if mono else "stereo"
+        parts.append(
+            f"[{index_of[seg.get('audio_path') or seg['path']]}:a]"
+            f"atrim=start={float(seg['start']):.3f}:"
+            f"end={float(seg['end']):.3f},"
+            f"asetpts=PTS-STARTPTS,aresample=44100,"
+            f"aformat=sample_fmts=fltp:channel_layouts={layout}"
+            f"{extra}[{lab}]")
+        labels.append(f"[{lab}]")
+    parts.append("".join(labels) +
+                 f"concat=n={len(labels)}:v=0:a=1[out]")
+    cmd = [ffmpeg, "-y", "-v", "error"]
+    for p in inputs:
+        cmd += ["-i", p]
+    if filter_script:
+        with open(filter_script, "w", encoding="utf-8") as f:
+            f.write(";".join(parts))
+        cmd += ["-/filter_complex", filter_script]
+    else:
+        cmd += ["-filter_complex", ";".join(parts)]
+    cmd += ["-map", "[out]"]
+    if fmt == "mp3":
+        cmd += ["-c:a", "libmp3lame", "-b:a", "320k"]
+    elif fmt == "flac":
+        cmd += ["-c:a", "flac"]
+    else:
+        cmd += ["-c:a", "pcm_s16le"]
+    cmd.append(out_path)
+    return cmd
+
+
+def _cut_parse_video_info(text):
+    # ffmpeg -i の stderr から動画ストリーム情報を拾う。
+    # 動画が無ければ None。mp3 のジャケット画像 (attached pic) は除く。
+    if not text:
+        return None
+    dur = None
+    m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)", text)
+    if m:
+        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 \
+            + float(m.group(3))
+    for line in str(text).splitlines():
+        if "Video:" not in line or "attached pic" in line:
+            continue
+        m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
+        if not m:
+            continue
+        fps = None
+        mf = re.search(r"([\d.]+)\s*fps", line)
+        if not mf:
+            mf = re.search(r"([\d.]+)\s*tbr", line)
+        if mf:
+            try:
+                fps = float(mf.group(1))
+            except Exception:
+                fps = None
+        return {"width": int(m.group(1)), "height": int(m.group(2)),
+                "fps": fps, "duration": dur}
+    return None
+
+
+def _cut_video_target(segments):
+    # 書き出しの解像度/fps は最初の動画区間に合わせる (偶数化)。
+    for seg in segments:
+        v = seg.get("video")
+        if v and v.get("width") and v.get("height"):
+            w = max(2, int(v["width"]) // 2 * 2)
+            h = max(2, int(v["height"]) // 2 * 2)
+            fps = v.get("fps") or 30.0
+            fps = max(1.0, min(30.0, float(fps)))
+            return w, h, fps
+    return 1280, 720, 30.0
+
+
+def _cut_video_export_cmd(ffmpeg, segments, gap, out_path,
+                          mono=False, fade=0.008,
+                          vcodec="libx264", filter_script=None):
+    # 動画+音声で区間を繋ぐ MP4 書き出しコマンド。
+    # segments の各要素に "video" (情報 or None) が付いている前提。
+    # 映像の無い区間と繋ぎ無音は黒画面になる。
+    inputs = []
+    index_of = {}
+    for seg in segments:
+        # 映像は元ファイル、音声は分離トラック (audio_path) から取る。
+        # ボーカル区間でも元の動画が付く (リンク維持)。
+        for p in (seg["path"], seg.get("audio_path") or seg["path"]):
+            if p not in index_of:
+                index_of[p] = len(inputs)
+                inputs.append(p)
+    tw, th, tfps = _cut_video_target(segments)
+    layout = "mono" if mono else "stereo"
+    parts = []
+    labels = []
+    for i, seg in enumerate(segments):
+        if i > 0 and gap and float(gap) > 0:
+            g = float(gap)
+            parts.append(
+                f"color=c=black:s={tw}x{th}:r={tfps:.3f}:d={g:.3f},"
+                f"setpts=PTS-STARTPTS,format=yuv420p[vgap{i}]")
+            parts.append(
+                f"anullsrc=r=44100:cl={layout},atrim=0:{g:.3f},"
+                f"asetpts=PTS-STARTPTS[agap{i}]")
+            labels.append(f"[vgap{i}][agap{i}]")
+        dur = max(0.0, float(seg["end"]) - float(seg["start"]))
+        if seg.get("video"):
+            parts.append(
+                f"[{index_of[seg['path']]}:v]"
+                f"trim=start={float(seg['start']):.3f}:"
+                f"end={float(seg['end']):.3f},"
+                f"setpts=PTS-STARTPTS,fps={tfps:.3f},"
+                f"scale={tw}:{th}:"
+                f"force_original_aspect_ratio=decrease,"
+                f"pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,"
+                f"setsar=1,format=yuv420p[vseg{i}]")
+        else:
+            parts.append(
+                f"color=c=black:s={tw}x{th}:r={tfps:.3f}:"
+                f"d={dur:.3f},setpts=PTS-STARTPTS,"
+                f"format=yuv420p[vseg{i}]")
+        extra = ""
+        gain = seg.get("gain_db")
+        if gain:
+            extra += f",volume={float(gain):.2f}dB"
+        if fade and dur > fade * 3:
+            extra += (f",afade=t=in:st=0:d={fade:.3f}"
+                      f",afade=t=out:st={dur - fade:.3f}:d={fade:.3f}")
+        parts.append(
+            f"[{index_of[seg.get('audio_path') or seg['path']]}:a]"
+            f"atrim=start={float(seg['start']):.3f}:"
+            f"end={float(seg['end']):.3f},"
+            f"asetpts=PTS-STARTPTS,aresample=44100,"
+            f"aformat=sample_fmts=fltp:channel_layouts={layout}"
+            f"{extra}[aseg{i}]")
+        labels.append(f"[vseg{i}][aseg{i}]")
+    parts.append("".join(labels) +
+                 f"concat=n={len(labels)}:v=1:a=1[vout][aout]")
+    cmd = [ffmpeg, "-y", "-v", "error"]
+    for p in inputs:
+        cmd += ["-i", p]
+    if filter_script:
+        with open(filter_script, "w", encoding="utf-8") as f:
+            f.write(";".join(parts))
+        cmd += ["-/filter_complex", filter_script]
+    else:
+        cmd += ["-filter_complex", ";".join(parts)]
+    cmd += ["-map", "[vout]", "-map", "[aout]"]
+    if vcodec == "libx264":
+        cmd += ["-c:v", "libx264", "-crf", "20", "-preset", "fast"]
+    else:
+        cmd += ["-c:v", vcodec, "-q:v", "3"]
+    cmd += ["-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", out_path]
+    return cmd
+
+
+def _cut_frame_size(vw, vh, box_w=320, box_h=320):
+    # プレビュー枠に収まる偶数サイズ (縦横比維持)
+    if not vw or not vh:
+        return box_w, box_h * 9 // 16
+    scale = min(box_w / float(vw), box_h / float(vh))
+    w = max(2, int(vw * scale) // 2 * 2)
+    h = max(2, int(vh * scale) // 2 * 2)
+    return w, h
+
+
+def _cut_frame_cmd(ffmpeg, path, sec, w, h, fps=None):
+    # プレビュー用フレーム取得コマンド (raw RGB24 を stdout へ)。
+    # fps=None: sec の1枚だけ / fps指定: sec からその fps で流す。
+    vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black")
+    cmd = [ffmpeg, "-v", "error", "-ss", f"{max(0.0, sec):.3f}",
+           "-i", path, "-an"]
+    if fps:
+        cmd += ["-vf", f"fps={fps}," + vf]
+    else:
+        cmd += ["-frames:v", "1", "-vf", vf]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    return cmd
+
+
+def _cut_unique_out_path(outdir, fmt, stamp=None):
+    # カット編集_日時.ext (既にあれば _2, _3 ... を付けて上書きしない)
+    stamp = stamp or time.strftime("%Y%m%d_%H%M%S")
+    base = os.path.join(outdir, f"カット編集_{stamp}.{fmt}")
+    if not os.path.exists(base):
+        return base
+    for i in range(2, 1000):
+        cand = os.path.join(outdir, f"カット編集_{stamp}_{i}.{fmt}")
+        if not os.path.exists(cand):
+            return cand
+    return base
+
+
+def _cut_clamp_view(v0, span, dur):
+    # 表示範囲 [v0, v0+span] をファイル内に収める
+    span = max(0.5, min(float(span), float(dur))) if dur > 0 else span
+    nv0 = max(0.0, min(float(v0), max(0.0, dur - span)))
+    return nv0, nv0 + span
+
+
+def _cut_map_x(sec, dur, width):
+    # 全体マップ上の x 座標 (秒 -> px)
+    if dur <= 0 or width <= 0:
+        return 0.0
+    return max(0.0, min(1.0, float(sec) / float(dur))) * width
+
+
+def _cut_map_sec(x, dur, width):
+    # 全体マップ上の秒 (px -> 秒)
+    if dur <= 0 or width <= 0:
+        return 0.0
+    return max(0.0, min(1.0, float(x) / float(width))) * dur
+
+
+def _cut_shift_spans(spans, offset):
+    # 試聴シーク用: 再生区間リストを offset 秒進めた形にずらす。
+    # offset より前に終わる区間は落とし、跨ぐ区間は頭を切る。
+    out = []
+    for sp in spans:
+        length = None
+        if sp.get("end") is not None:
+            length = max(0.0, sp["end"] - sp["start"])
+        if length is not None and sp["offset"] + length <= offset:
+            continue
+        if sp["offset"] >= offset:
+            out.append(dict(sp, offset=sp["offset"] - offset))
+        else:
+            delta = offset - sp["offset"]
+            out.append({"offset": 0.0, "path": sp["path"],
+                        "start": sp["start"] + delta,
+                        "end": sp.get("end")})
+    return out
+
+
+# 分離トラック (2026-12-13 Suzu 依頼: カット編集内で声と伴奏に
+# 分けて、動画とリンクしたまま切り替える)
+_CUT_TRACK_LABELS = {"orig": "元音声", "vocal": "ボーカル",
+                     "accomp": "伴奏"}
+
+
+def _cut_track_label(track):
+    return _CUT_TRACK_LABELS.get(str(track or "orig"), "元音声")
+
+
+def _cut_seg_track(seg):
+    t = str((seg or {}).get("track") or "orig")
+    return t if t in _CUT_TRACK_LABELS else "orig"
+
+
+def _cut_segment_label(idx, seg):
+    # 区間リスト1行分。分離トラックの区間は [ボーカル] 等を付ける。
+    track = _cut_seg_track(seg)
+    mark = f"[{_cut_track_label(track)}] " if track != "orig" else ""
+    return (f"{idx}. {mark}"
+            f"{_ellipsis_mid(os.path.basename(seg['path']), 52)}"
+            f"　{_cut_fmt_time(seg['start'])}–"
+            f"{_cut_fmt_time(seg['end'])}"
+            f"（{seg['end'] - seg['start']:.1f}秒）")
+
+
+def _cut_sep_cache_key(path, size, mtime):
+    # 分離キャッシュのキー: 絶対パス+サイズ+更新時刻のハッシュ。
+    # 同名ファイルや中身が変わったファイルと混ざらないようにする。
+    raw = f"{os.path.abspath(str(path))}|{int(size)}|{int(mtime)}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def scan_builtin_refs():
@@ -408,6 +855,13 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.8.0", [
+        "「カット編集」を追加しました。左メニューから横長の編集ウィンドウが開き、波形を見ながら使いたい部分だけを選んで繋げられます",
+        "無音の自動カット、複数ファイルの取り込み、区間の並べ替え・元に戻す、繋げた結果の試聴に対応しました",
+        "動画ファイルは映像プレビューを見ながら編集でき、MP4でも書き出せます",
+        "編集の中で声と伴奏に分けて、元音声／ボーカル／伴奏を切り替えながら区間を選べます（分離はファイルの長さくらい時間がかかります）",
+        "書き出したファイルをそのまま学習素材に送れるようにしました",
+    ]),
     ("2.7.4", [
         "素材ファイルが壊れていたり対応していない形式だったときに、英語のエラーではなく理由と対処法を表示するようにしました",
     ]),
@@ -857,9 +1311,11 @@ class App(_Base):
         self.large = False
         self.settings["large"] = False
         self.mode = self.settings.get("mode", "zunda")
-        if self.mode not in [m[0] for m in MODES]:
+        if self.mode not in [m[0] for m in MODES] \
+                or self.mode == "cut":
             # 廃止したモード (ピアノ化など) が保存されていたら
-            # 歌わせるモードに落とす (落とさないためのガード)
+            # 歌わせるモードに落とす (落とさないためのガード)。
+            # カット編集は別ウィンドウなのでモードとしては持たない。
             self.mode = "zunda"
         self.fmt = self.settings.get("format", "mp3")
         # キーの高さ・分離精度・分離エンジン・品質モデルは固定。
@@ -990,6 +1446,64 @@ class App(_Base):
         self.rec_queue = queue.Queue()
         self.rec_app_map = {}
         self.rec_out_path = ""
+        # カット編集 (2026-12-13 Suzu 依頼)
+        self.cut_format = str(self.settings.get("cut_format", "mp3"))
+        if self.cut_format not in ("wav", "mp3", "flac", "mp4"):
+            self.cut_format = "mp3"
+        try:
+            self.cut_gap = float(self.settings.get("cut_gap", 0.3))
+        except Exception:
+            self.cut_gap = 0.3
+        if self.cut_gap not in (0.0, 0.3, 0.6):
+            self.cut_gap = 0.3
+        self.cut_silence_sens = str(
+            self.settings.get("cut_silence_sens", "normal"))
+        if self.cut_silence_sens not in ("weak", "normal", "strong"):
+            self.cut_silence_sens = "normal"
+        self.cut_files = []        # 読み込んだファイルのパス一覧
+        self.cut_cur = -1          # 表示中ファイルの index
+        self.cut_segments = []     # [{path, start, end, track}, ...]
+        # 声/伴奏分離トラック (2026-12-13 Suzu 依頼)
+        self.cut_track = {}        # path -> orig/vocal/accomp
+        self.cut_sep = {}          # path -> {vocal, accomp, dir}
+        self.cut_sep_proc = None   # 分離中の engine プロセス
+        self.cut_sep_path = None   # 分離中の元ファイル
+        self.cut_sep_started = 0.0
+        self.cut_sep_cancelled = False
+        self.cut_sel = [0.0, 0.0]  # 波形上の選択範囲 (秒)
+        self.cut_cursor = 0.0      # クリック位置 (秒)
+        self.cut_cache = {}        # path -> 解析結果 (波形/VAD用)
+        self.cut_last_export = ""  # 直近の書き出しファイル
+        self.cut_exporting = False
+        self._cut_token = 0        # 解析スレッドの世代管理
+        self._cut_drag_x = None    # 波形ドラッグ開始位置
+        self.cut_normalize = bool(
+            self.settings.get("cut_normalize", False))
+        self.cut_mono = bool(self.settings.get("cut_mono", False))
+        self.cut_win = None        # カット編集ウィンドウ
+        self.cut_undo = []         # 区間リストの履歴 (最大30)
+        self.cut_view = [0.0, 0.0]  # 波形の表示範囲 (0,0=全体)
+        self.cut_play = None       # 再生中情報 {spans,total,t0,seek}
+        self._cut_play_after = None  # 赤ライン更新タイマー id
+        self._cut_seek_drag = None  # 赤バーのドラッグシーク中情報
+        self._cut_map_drag = None   # 全体マップのドラッグ中情報
+        self._cut_map_rect = None   # 全体マップの表示枠 (x0,x1,w,h)
+        self._cut_play_token = 0
+        # 動画プレビュー (2026-12-13 Suzu 依頼)
+        self.cut_video_info = {}   # path -> (mtime, 情報 or None)
+        self._cut_vid_probing = set()
+        self._cut_vid_proc = None
+        self._cut_vid_queue = queue.Queue(maxsize=3)
+        self._cut_vid_token = 0
+        self._cut_vid_state = None  # {path,start,fps,span_key,...}
+        self.cut_vid_img = None
+        self._cut_vid_frame_sec = None
+        self._cut_vid_frame_path = None
+        self._cut_vid_static_after = None
+        self._cut_vid_static_key = None
+        self._cut_vid_prev_w = None
+        self._cut_vid_codec = None
+        self._cut_render_note = ""   # 非同期再生開始の世代管理
         self.rt_end_msg = "" 
         try:
             self.rt_gain_db = float(
@@ -1418,7 +1932,8 @@ class App(_Base):
                     side, text={"separate": "音声分離",
                                 "zunda": "歌わせる",
                                 "train": "声モデル学習",
-                                "realtime": "リアルタイム変換"}.get(
+                                "realtime": "リアルタイム変換",
+                                "cut": "カット編集"}.get(
                                     key, name),
                     height=30, corner_radius=0,
                     fg_color=PANEL, text_color=TEXT, anchor="w",
@@ -2739,7 +3254,15 @@ class App(_Base):
         self.always_on_top = bool(on)
         self.settings["always_on_top"] = self.always_on_top
         try:
-            self.attributes("-topmost", self.always_on_top)
+            # カット編集が開いている間はメインを最前面に
+            # 固定しない (編集ウィンドウが裏に隠れるため)。
+            # 閉じたときに _dlg_above_menu 側で戻る。
+            _cw = getattr(self, "cut_win", None)
+            if _cw is not None and _cw.winfo_exists():
+                self.attributes("-topmost", False)
+                _cw.attributes("-topmost", self.always_on_top)
+            else:
+                self.attributes("-topmost", self.always_on_top)
         except Exception:
             pass
         self._paint_topmost_chips()
@@ -5664,6 +6187,3062 @@ class App(_Base):
         self._rec_set_source(self.rec_source)
         self._rec_set_format(self.rec_format)
 
+    # ---------- カット編集 (2026-12-13 Suzu 依頼) ----------
+    # 学習に使いたい部分だけ切り取って繋げる横長の別ウィンドウ。
+    # メイン画面のモードは切り替えず、メニューから開く。
+
+    def _cut_btn(self, parent, text, width, command, accent=False):
+        b = ctk.CTkButton(
+            parent, text=text, width=width, height=26, corner_radius=0,
+            fg_color=ACCENT if accent else BTN_BG,
+            hover_color=HOVER_BLUE if accent else "#2A3644",
+            text_color=ACCENT_TEXT if accent else TEXT,
+            border_color=ACCENT if accent else BTN_BORDER,
+            border_width=1, command=command)
+        self.fonts.append((b, 12, "bold"))
+        return b
+
+    def _open_cut_editor(self):
+        win = getattr(self, "cut_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    self._cut_raise_editor()
+                    win.focus_force()
+                    return
+            except Exception:
+                pass
+            self.cut_win = None
+        # メインで選んでいるファイルがあれば最初に入れておく
+        if not self.cut_files and self.input_path \
+                and os.path.isfile(self.input_path):
+            self.cut_files = [self.input_path]
+            self.cut_cur = 0
+        dlg = ctk.CTkToplevel(self)
+        self.cut_win = dlg
+        dlg.title("VOXFORGE カット編集")
+        dlg.configure(fg_color=BG)
+        # transient (所有関係) を付けるとメインを押した後に
+        # 編集ウィンドウを押しても手前に来ないことがあるため
+        # 独立ウィンドウにする (2026-12-13 Suzu 報告)
+        dlg.geometry("1000x640")
+        dlg.minsize(760, 520)
+        self._mod_dialog_shell(dlg, "カット編集")
+        close_btn = ctk.CTkButton(
+            dlg, text="✕", width=30, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._cut_close)
+        close_btn.place(relx=1.0, x=-8, y=4, anchor="ne")
+        self.fonts.append((close_btn, 11, "bold"))
+        # 右上の最大化ボタン (2026-12-13 Suzu 依頼)
+        self._cut_maximized = False
+        self._cut_prev_geom = None
+        self.cut_max_btn = ctk.CTkButton(
+            dlg, text="⤢", width=30, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=1, command=self._cut_toggle_maximize)
+        self.cut_max_btn.place(relx=1.0, x=-44, y=4, anchor="ne")
+        self.fonts.append((self.cut_max_btn, 11, "bold"))
+        dlg.protocol("WM_DELETE_WINDOW", self._cut_close)
+        self._build_cut_editor(dlg)
+        grip = self._label(dlg, "⤡", 14, "bold", SUB)
+        grip.place(relx=1.0, rely=1.0, x=-4, y=-2, anchor="se")
+        grip._no_drag = True
+        _rs = {}
+
+        def _rs_start(e):
+            _rs["x"] = e.x_root
+            _rs["y"] = e.y_root
+            _rs["w"] = dlg.winfo_width()
+            _rs["h"] = dlg.winfo_height()
+
+        def _rs_move(e):
+            if "w" not in _rs:
+                return
+            nw = max(760, _rs["w"] + e.x_root - _rs["x"])
+            nh = max(520, _rs["h"] + e.y_root - _rs["y"])
+            dlg.geometry(f"{nw}x{nh}")
+        grip.bind("<ButtonPress-1>", _rs_start)
+        grip.bind("<B1-Motion>", _rs_move)
+        # どこを押しても編集ウィンドウを手前に出す。
+        # 最前面表示ONの間はメイン側の最前面を外したままにする。
+        dlg.bind("<ButtonPress-1>",
+                 lambda e: self._cut_raise_editor(), add="+")
+        dlg.bind("<FocusIn>",
+                 lambda e: self._cut_raise_editor(), add="+")
+        dlg.bind("<Control-z>", self._cut_key_undo)
+        dlg.bind("<space>", self._cut_key_space)
+        dlg.bind("<Return>", self._cut_key_enter)
+        dlg.bind("<Delete>", self._cut_key_delete)
+        if _DND:
+            for w in (dlg, self.cut_wave, self.cut_map,
+                      self.cut_file_list, self.cut_list):
+                try:
+                    w.drop_target_register(DND_FILES)
+                    w.dnd_bind("<<Drop>>", self._cut_on_drop)
+                except Exception:
+                    pass
+        self._cut_files_refresh()
+        self._cut_segments_refresh()
+        self._cut_chips_refresh()
+        if self.cut_cur >= 0:
+            self._cut_show_current()
+
+    def _cut_raise_editor(self):
+        """カット編集ウィンドウを必ずメインより手前に出す。"""
+        win = getattr(self, "cut_win", None)
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+            if getattr(self, "always_on_top", False):
+                self.attributes("-topmost", False)
+                win.attributes("-topmost", True)
+            win.lift()
+        except Exception:
+            pass
+
+    def _cut_toggle_maximize(self):
+        """編集ウィンドウを画面いっぱい⇔元の大きさに切り替える。"""
+        win = getattr(self, "cut_win", None)
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+            if getattr(self, "_cut_maximized", False):
+                prev = self._cut_prev_geom
+                self._cut_maximized = False
+                self._cut_prev_geom = None
+                if prev:
+                    win.geometry(prev)
+                self.cut_max_btn.configure(text="⤢")
+            else:
+                self._cut_prev_geom = win.geometry()
+                x, y = 0, 0
+                w = win.winfo_screenwidth()
+                h = win.winfo_screenheight()
+                try:
+                    # タスクバーを除いた作業領域 (Windows)
+                    import ctypes
+                    from ctypes import wintypes
+                    rect = wintypes.RECT()
+                    if ctypes.windll.user32.SystemParametersInfoW(
+                            0x0030, 0, ctypes.byref(rect), 0):
+                        x, y = rect.left, rect.top
+                        w = rect.right - rect.left
+                        h = rect.bottom - rect.top
+                except Exception:
+                    pass
+                win.geometry(f"{w}x{h}+{x}+{y}")
+                self._cut_maximized = True
+                self.cut_max_btn.configure(text="⧉")
+            self._cut_raise_editor()
+        except Exception:
+            pass
+
+    def _cut_close(self):
+        self._cut_vid_stop_pipe()
+        self._cut_stop_playback()
+        win = getattr(self, "cut_win", None)
+        self.cut_win = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _build_cut_editor(self, dlg):
+        def hair(parent):
+            ctk.CTkFrame(parent, fg_color=BORDER, height=1).pack(
+                fill="x", padx=6)
+
+        def chips(parent, items, store):
+            btns = {}
+            for v, t, w in items:
+                b = ctk.CTkButton(
+                    parent, text=t, width=w, height=24, corner_radius=0,
+                    fg_color=BTN_BG, border_color=BTN_BORDER,
+                    border_width=1,
+                    command=lambda vv=v: store(vv))
+                b.pack(side="left", padx=2)
+                btns[v] = b
+                self.fonts.append((b, 11, "bold"))
+            return btns
+
+        # --- 上段1: ファイル追加 / 無音カット / 元に戻す ---
+        top1 = ctk.CTkFrame(dlg, fg_color=PANEL2)
+        top1.pack(fill="x", padx=8, pady=(6, 2))
+        self._cut_btn(top1, "ファイルを追加", 118,
+                      self._cut_add_files).pack(side="left", padx=2)
+        self._label(top1, "無音カット", 11, "bold", SUB).pack(
+            side="left", padx=(12, 2))
+        self.cut_sens_buttons = chips(
+            top1, (("weak", "弱め", 52), ("normal", "標準", 52),
+                   ("strong", "強め", 52)), self._cut_set_sens)
+        self._cut_btn(top1, "このファイルに適用", 132,
+                      lambda: self._cut_auto_silence(False)).pack(
+            side="left", padx=(8, 2))
+        self._cut_btn(top1, "全ファイルに適用", 118,
+                      lambda: self._cut_auto_silence(True)).pack(
+            side="left", padx=2)
+        self.cut_undo_btn = self._cut_btn(
+            top1, "元に戻す", 84, self._cut_undo)
+        self.cut_undo_btn.pack(side="right", padx=2)
+        # --- 上段2: 書き出し設定 ---
+        top2 = ctk.CTkFrame(dlg, fg_color=PANEL2)
+        top2.pack(fill="x", padx=8, pady=2)
+        self._label(top2, "形式", 11, "bold", SUB).pack(
+            side="left", padx=(2, 2))
+        self.cut_fmt_buttons = chips(
+            top2, (("wav", "WAV", 52), ("mp3", "MP3", 52),
+                   ("flac", "FLAC", 56), ("mp4", "MP4（動画）", 84)),
+            self._cut_set_format)
+        self._label(top2, "繋ぎの無音", 11, "bold", SUB).pack(
+            side="left", padx=(10, 2))
+        self.cut_gap_buttons = chips(
+            top2, ((0.0, "なし", 48), (0.3, "0.3秒", 56),
+                   (0.6, "0.6秒", 56)), self._cut_set_gap)
+        self.cut_norm_btn = self._cut_btn(
+            top2, "音量をそろえる", 108,
+            lambda: self._cut_set_toggle("normalize"))
+        self.cut_norm_btn.pack(side="left", padx=(10, 2))
+        self.cut_mono_btn = self._cut_btn(
+            top2, "モノラル（学習用）", 128,
+            lambda: self._cut_set_toggle("mono"))
+        self.cut_mono_btn.pack(side="left", padx=2)
+        hair(dlg)
+        top3 = ctk.CTkFrame(dlg, fg_color=PANEL2)
+        top3.pack(fill="x", padx=8, pady=2)
+        self._label(top3, "ファイル名", 11, "bold", SUB).pack(
+            side="left", padx=(2, 4))
+        self.cut_name_entry = ctk.CTkEntry(
+            top3, height=26, corner_radius=0, fg_color=ENTRY_BG,
+            border_color=BTN_BORDER, border_width=1)
+        self.cut_name_entry.insert(
+            0, "カット編集_" + time.strftime("%Y%m%d_%H%M%S"))
+        self.cut_name_entry.pack(side="left", fill="x", expand=True)
+        self.fonts.append((self.cut_name_entry, 12, "normal"))
+        self.cut_export_btn = self._cut_btn(
+            top3, "書き出す", 104, self._cut_export, accent=True)
+        self.cut_export_btn.pack(side="left", padx=(8, 2))
+        self.cut_send_btn = self._cut_btn(
+            top3, "学習素材に送る", 124, self._cut_send_to_train)
+        self.cut_send_btn.pack(side="left", padx=2)
+        if not self.cut_last_export:
+            self.cut_send_btn.configure(state="disabled")
+        hair(dlg)
+        # --- 中段: 左ファイル一覧 / 右波形 (+動画プレビュー) ---
+        mid = ctk.CTkFrame(dlg, fg_color=PANEL2)
+        self.cut_mid = mid
+        mid.pack(fill="both", expand=True, padx=8, pady=2)
+        left = ctk.CTkFrame(mid, fg_color=PANEL2, width=210)
+        left.pack(side="left", fill="y", padx=(0, 6))
+        left.pack_propagate(False)
+        self._label(left, "読み込んだファイル", 11, "bold", SUB).pack(
+            anchor="w", pady=(2, 2))
+        self.cut_file_list = tk.Listbox(
+            left, height=8, bg=ENTRY_BG, fg=TEXT,
+            selectbackground=ACCENT, selectforeground="#04222B",
+            highlightthickness=1, highlightbackground=BORDER,
+            activestyle="none", exportselection=False,
+            font=("Yu Gothic UI", 10))
+        self.cut_file_list.pack(fill="both", expand=True)
+        self.cut_file_list._no_drag = True
+        self.cut_file_list.bind("<<ListboxSelect>>",
+                                self._cut_file_selected)
+        self._cut_btn(left, "このファイルを外す", 150,
+                      self._cut_remove_file).pack(
+            anchor="w", pady=(4, 2))
+        right = ctk.CTkFrame(mid, fg_color=PANEL2)
+        right.pack(side="left", fill="both", expand=True)
+        # 声/伴奏分離トラック切替 (2026-12-13 Suzu 依頼)。
+        # 左列下部に置くと高さ不足で潰れて見えなかったため、
+        # 波形の真上に大きく置く。分離前も灰色で常時表示。
+        trow = ctk.CTkFrame(right, fg_color=PANEL2)
+        trow.pack(fill="x", pady=(0, 4))
+        self._label(trow, "トラック", 12, "bold", SUB).pack(
+            side="left", padx=(2, 6))
+        self.cut_track_buttons = {}
+        for _v, _t, _w in (("orig", "元音声", 84),
+                           ("vocal", "ボーカル", 100),
+                           ("accomp", "伴奏", 72)):
+            _b = ctk.CTkButton(
+                trow, text=_t, width=_w, height=28, corner_radius=0,
+                fg_color=BTN_BG, border_color=BTN_BORDER,
+                border_width=1,
+                command=lambda vv=_v: self._cut_set_track(vv))
+            _b.pack(side="left", padx=2)
+            self.cut_track_buttons[_v] = _b
+            self.fonts.append((_b, 12, "bold"))
+        self.cut_sep_btn = self._cut_btn(
+            trow, "声と伴奏に分ける", 176, self._cut_separate)
+        self.cut_sep_btn.pack(side="left", padx=(12, 2))
+        self.cut_sep_cancel_btn = self._cut_btn(
+            trow, "分離をやめる", 116, self._cut_sep_cancel)
+        self.cut_sep_hint = self._label(
+            trow, "分離するとボーカル/伴奏に切り替えできます",
+            11, "normal", SUB)
+        self.cut_sep_hint.pack(side="left", padx=(10, 0))
+        self.cut_wave = tk.Canvas(
+            right, height=128, bg=ENTRY_BG, highlightthickness=1,
+            highlightbackground=BORDER)
+        self.cut_wave.pack(fill="x")
+        self.cut_wave._no_drag = True
+        self.cut_wave.bind("<Configure>",
+                           lambda e: self._cut_wave_draw())
+        self.cut_wave.bind("<ButtonPress-1>", self._cut_wave_press)
+        self.cut_wave.bind("<B1-Motion>", self._cut_wave_motion)
+        self.cut_wave.bind("<ButtonRelease-1>",
+                           self._cut_wave_release)
+        self.cut_wave.bind("<Motion>", self._cut_wave_hover)
+        self.cut_wave.bind("<MouseWheel>", self._cut_wave_wheel)
+        # 全体マップ: ファイル全体の中で今どこを拡大表示して
+        # いるかを示し、枠をドラッグして表示位置を動かせる
+        # (2026-12-13 Suzu 依頼)
+        self.cut_map = tk.Canvas(
+            right, height=34, bg=ENTRY_BG, highlightthickness=1,
+            highlightbackground=BORDER)
+        self.cut_map.pack(fill="x", pady=(3, 0))
+        self.cut_map._no_drag = True
+        self.cut_map.bind("<Configure>",
+                          lambda e: self._cut_map_draw())
+        self.cut_map.bind("<ButtonPress-1>", self._cut_map_press)
+        self.cut_map.bind("<B1-Motion>", self._cut_map_motion)
+        self.cut_map.bind("<ButtonRelease-1>",
+                          self._cut_map_release)
+        self.cut_map.bind("<Motion>", self._cut_map_hover)
+        self.cut_map.bind("<MouseWheel>", self._cut_map_wheel)
+        wrow = ctk.CTkFrame(right, fg_color=PANEL2)
+        wrow.pack(fill="x", pady=(3, 0))
+        self.cut_time_label = self._label(
+            wrow, "ファイルを追加してね", 11, "normal", SUB)
+        self.cut_time_label.pack(side="left")
+        self._cut_btn(wrow, "全体表示", 76,
+                      self._cut_zoom_fit).pack(side="right", padx=2)
+        self._cut_btn(wrow, "＋ 拡大", 64,
+                      lambda: self._cut_zoom(0.5)).pack(
+            side="right", padx=2)
+        self._cut_btn(wrow, "－ 縮小", 64,
+                      lambda: self._cut_zoom(2.0)).pack(
+            side="right", padx=2)
+        self._cut_btn(wrow, "▶", 36,
+                      lambda: self._cut_pan(0.5)).pack(
+            side="right", padx=2)
+        self._cut_btn(wrow, "◀", 36,
+                      lambda: self._cut_pan(-0.5)).pack(
+            side="right", padx=2)
+        rrow = ctk.CTkFrame(right, fg_color=PANEL2)
+        rrow.pack(fill="x", pady=(4, 0))
+        self._label(rrow, "開始", 11, "bold", SUB).pack(
+            side="left", padx=(0, 3))
+        self.cut_start_entry = ctk.CTkEntry(
+            rrow, width=84, height=26, corner_radius=0,
+            fg_color=ENTRY_BG, border_color=BTN_BORDER,
+            border_width=1)
+        self.cut_start_entry.pack(side="left")
+        self._label(rrow, "終了", 11, "bold", SUB).pack(
+            side="left", padx=(8, 3))
+        self.cut_end_entry = ctk.CTkEntry(
+            rrow, width=84, height=26, corner_radius=0,
+            fg_color=ENTRY_BG, border_color=BTN_BORDER,
+            border_width=1)
+        self.cut_end_entry.pack(side="left")
+        for ent in (self.cut_start_entry, self.cut_end_entry):
+            ent.bind("<Return>", lambda e: self._cut_entries_apply())
+            ent.bind("<FocusOut>",
+                     lambda e: self._cut_entries_apply())
+            self.fonts.append((ent, 12, "normal"))
+        self._cut_btn(rrow, "▶ 選択範囲を再生", 128,
+                      self._cut_play_selection).pack(
+            side="left", padx=(10, 2))
+        self._cut_btn(rrow, "▶ 全体を再生", 104,
+                      self._cut_play_all).pack(side="left", padx=2)
+        self._cut_btn(rrow, "⏹ 停止", 68,
+                      self._cut_stop_playback).pack(
+            side="left", padx=2)
+        self.cut_add_btn = self._cut_btn(
+            rrow, "この範囲をリストに追加", 168,
+            self._cut_add_selection, accent=True)
+        self.cut_add_btn.pack(side="right", padx=2)
+        # 動画プレビュー (動画ファイルのときだけ右端に出る。
+        # 2026-12-13 Suzu 依頼: 再生位置に同期して映像も流す)
+        self.cut_vid_frame = ctk.CTkFrame(
+            mid, fg_color=PANEL2, width=340)
+        self.cut_vid_frame.pack_propagate(False)
+        self._label(self.cut_vid_frame, "映像プレビュー", 11,
+                    "bold", SUB).pack(anchor="w", pady=(2, 2))
+        self.cut_vid_label = tk.Label(
+            self.cut_vid_frame, bg="#000000", fg=SUB,
+            text="動画ファイルを開くと\nここに映像が出ます",
+            font=("Yu Gothic UI", 11))
+        self.cut_vid_label.pack(fill="both", expand=True)
+        self.cut_vid_label._no_drag = True
+        self.cut_vid_info = self._label(
+            self.cut_vid_frame, "", 11, "normal", SUB,
+            wraplength=320)
+        self.cut_vid_info.pack(anchor="w", pady=(4, 2))
+        hair(dlg)
+        # --- 下段: カットリスト ---
+        lhdr = ctk.CTkFrame(dlg, fg_color=PANEL2)
+        lhdr.pack(fill="x", padx=8, pady=(3, 2))
+        self._label(lhdr, "繋げる区間リスト", 12, "bold").pack(
+            side="left")
+        self.cut_total_label = self._label(
+            lhdr, "合計 0秒（0区間）", 12, "bold", ACCENT)
+        self.cut_total_label.pack(side="left", padx=(12, 0))
+        self._label(
+            lhdr, "Space=再生/停止 Enter=追加 Delete=削除 "
+                  "Ctrl+Z=元に戻す（区間をダブルクリックで表示）",
+            10, "normal", SUB).pack(side="right")
+        lframe = ctk.CTkFrame(dlg, fg_color=PANEL2)
+        lframe.pack(fill="x", padx=8)
+        self.cut_list = tk.Listbox(
+            lframe, height=6, bg=ENTRY_BG, fg=TEXT,
+            selectbackground=ACCENT, selectforeground="#04222B",
+            highlightthickness=1, highlightbackground=BORDER,
+            activestyle="none", exportselection=False,
+            font=("Yu Gothic UI", 11))
+        self.cut_list.pack(side="left", fill="x", expand=True)
+        self.cut_list._no_drag = True
+        sb = tk.Scrollbar(lframe, orient="vertical",
+                          command=self.cut_list.yview)
+        sb.pack(side="right", fill="y")
+        self.cut_list.configure(yscrollcommand=sb.set)
+        self.cut_list.bind("<Double-Button-1>",
+                           self._cut_list_jump)
+        brow = ctk.CTkFrame(dlg, fg_color=PANEL2)
+        brow.pack(fill="x", padx=8, pady=(4, 2))
+        self._cut_btn(brow, "上へ", 64,
+                      lambda: self._cut_list_move(-1)).pack(
+            side="left", padx=2)
+        self._cut_btn(brow, "下へ", 64,
+                      lambda: self._cut_list_move(1)).pack(
+            side="left", padx=2)
+        self._cut_btn(brow, "削除", 64,
+                      self._cut_list_delete).pack(side="left", padx=2)
+        self._cut_btn(brow, "全部消す", 84,
+                      self._cut_list_clear).pack(side="left", padx=2)
+        self._cut_btn(brow, "▶ 繋げた結果を試聴", 156,
+                      self._cut_preview_joined).pack(
+            side="left", padx=(12, 2))
+        self.cut_note_label = self._label(
+            dlg, "波形をドラッグして使いたい範囲を選んでね。"
+                 "再生中の赤いバーはドラッグで移動できて、"
+                 "波形下の全体図は枠をドラッグすると表示位置が動きます。"
+                 "ファイルはこのウィンドウにドロップでも追加できます。"
+            "動画ファイルは映像プレビュー付きで、"
+            "MP4形式で映像ごと書き出せます。"
+            "波形の上の「声と伴奏に分ける」で分離すると、"
+            "映像とリンクしたまま元音声/ボーカル/伴奏を"
+            "切り替えて切り取れます。",
+            11, "normal", SUB, wraplength=960)
+        self.cut_note_label.pack(anchor="w", padx=10, pady=(2, 8))
+
+    def _cut_set_status(self, text):
+        try:
+            self.cut_note_label.configure(text=text)
+        except Exception:
+            pass
+        try:
+            self.status_label.configure(text=text)
+        except Exception:
+            pass
+
+    # ----- カット編集: ファイルと解析 -----
+    def _cut_add_files(self):
+        paths = filedialog.askopenfilenames(
+            parent=getattr(self, "cut_win", self),
+            filetypes=AUDIO_EXTS)
+        if paths:
+            self._cut_add_paths(list(paths))
+
+    def _cut_on_drop(self, event):
+        try:
+            paths = self.tk.splitlist(event.data)
+        except Exception:
+            paths = []
+        files = []
+        for p in paths:
+            if os.path.isfile(p):
+                files.append(p)
+            elif os.path.isdir(p):
+                try:
+                    for name in sorted(os.listdir(p)):
+                        fp = os.path.join(p, name)
+                        if os.path.isfile(fp) and \
+                                os.path.splitext(name)[1].lower() \
+                                in AUDIO_FILE_EXTS:
+                            files.append(fp)
+                except Exception:
+                    pass
+        if files:
+            self._cut_add_paths(files)
+        return "break"
+
+    def _cut_add_paths(self, paths):
+        added = []
+        for p in paths:
+            if os.path.isfile(p) and p not in self.cut_files:
+                self.cut_files.append(p)
+                added.append(p)
+        if not added:
+            self._cut_set_status("追加できる新しいファイルがありません")
+            return
+        self._cut_stop_playback()
+        self.cut_cur = self.cut_files.index(added[0])
+        self.cut_sel = [0.0, 0.0]
+        self._cut_files_refresh()
+        self._cut_show_current()
+        self._cut_set_status(f"{len(added)}ファイルを追加しました")
+
+    def _cut_files_refresh(self):
+        try:
+            lb = self.cut_file_list
+            if not lb.winfo_exists():
+                return
+        except Exception:
+            return
+        lb.delete(0, "end")
+        for p in self.cut_files:
+            mark = "🎬 " if self._cut_video_cached(p)[1] else ""
+            if self._cut_sep_cached(p):
+                mark += "🎤 "
+            lb.insert("end", mark + _ellipsis_mid(
+                os.path.basename(p), 30))
+        if 0 <= self.cut_cur < len(self.cut_files):
+            lb.selection_clear(0, "end")
+            lb.selection_set(self.cut_cur)
+            lb.see(self.cut_cur)
+
+    def _cut_file_selected(self, _event=None):
+        try:
+            sel = self.cut_file_list.curselection()
+        except Exception:
+            return
+        if sel and sel[0] != self.cut_cur:
+            self._cut_stop_playback()
+            self.cut_cur = sel[0]
+            self.cut_sel = [0.0, 0.0]
+            self._cut_show_current()
+
+    def _cut_remove_file(self):
+        if not (0 <= self.cut_cur < len(self.cut_files)):
+            return
+        self._cut_stop_playback()
+        path = self.cut_files.pop(self.cut_cur)
+        self.cut_cache.pop(path, None)
+        if self.cut_cur >= len(self.cut_files):
+            self.cut_cur = len(self.cut_files) - 1
+        self.cut_sel = [0.0, 0.0]
+        self._cut_files_refresh()
+        self._cut_show_current()
+        self._cut_set_status(
+            f"「{os.path.basename(path)}」を一覧から外しました"
+            "（リストの区間はそのままです）")
+
+    def _cut_cur_path(self):
+        if 0 <= self.cut_cur < len(self.cut_files):
+            return self.cut_files[self.cut_cur]
+        return None
+
+    def _cut_decode(self, path):
+        # ffmpeg で 8kHz モノラルに落として波形ピークと
+        # フレームRMS/ピークdB を作る (stdlib のみ)。
+        ff = self._ffmpeg_gui()
+        if not ff:
+            raise RuntimeError("ffmpegが見つかりません")
+        r = subprocess.run(
+            [ff, "-v", "error", "-i", path, "-vn", "-ac", "1",
+             "-ar", "8000", "-f", "s16le", "-"],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=900)
+        raw = r.stdout or b""
+        if r.returncode != 0 or len(raw) < 320:
+            raise RuntimeError("音声を読み取れませんでした")
+        sr = 8000
+        n = len(raw) // 2
+        duration = n / sr
+        try:
+            import audioop
+            peak = audioop.max(raw, 2)
+            peak_db = 20.0 * math.log10(peak / 32768.0 + 1e-12)
+            frame_bytes = int(sr * 0.02) * 2
+            frame_db = []
+            frame_peak_db = []
+            for off in range(0, len(raw) - frame_bytes + 1,
+                             frame_bytes):
+                frag = raw[off:off + frame_bytes]
+                rms = audioop.rms(frag, 2)
+                frame_db.append(
+                    20.0 * math.log10(rms / 32768.0 + 1e-9))
+                pk = audioop.max(frag, 2)
+                frame_peak_db.append(
+                    20.0 * math.log10(pk / 32768.0 + 1e-12))
+            buckets = 3000
+            blen = max(2, (len(raw) // buckets // 2) * 2)
+            peaks = []
+            for off in range(0, len(raw), blen):
+                peaks.append(audioop.max(raw[off:off + blen], 2)
+                             / 32768.0)
+        except Exception:
+            samples = array.array("h")
+            samples.frombytes(raw[:n * 2])
+            if sys.byteorder == "big":
+                samples.byteswap()
+            frame_db, peak_db = _cut_frame_db(samples, sr)
+            frame_peak_db = list(frame_db)
+            buckets = 3000
+            blen = max(1, n // buckets)
+            peaks = []
+            for off in range(0, n, blen):
+                seg = samples[off:off + blen]
+                peaks.append(max((abs(v) for v in seg),
+                                 default=0) / 32768.0)
+        return {"mtime": os.path.getmtime(path),
+                "duration": duration, "peaks": peaks,
+                "frame_db": frame_db,
+                "frame_peak_db": frame_peak_db,
+                "peak_db": peak_db}
+
+    def _cut_track_of(self, path):
+        t = self.cut_track.get(path, "orig")
+        if t != "orig" and not self._cut_sep_cached(path):
+            return "orig"
+        return t
+
+    def _cut_audio_path(self, path, track=None):
+        """区間/再生で実際に読む音声ファイル (分離トラック含む)。"""
+        track = track or self._cut_track_of(path)
+        if track in ("vocal", "accomp"):
+            sep = self._cut_sep_cached(path)
+            if sep:
+                return sep[track]
+            return None
+        return path
+
+    def _cut_entry(self, path, track=None):
+        # 解析キャッシュは実際に読む音声ファイル単位で持つ
+        ap = self._cut_audio_path(path, track) if path else None
+        if not ap:
+            return None
+        ent = self.cut_cache.get(ap)
+        if ent is not None:
+            try:
+                if ent["mtime"] == os.path.getmtime(ap):
+                    return ent
+            except Exception:
+                pass
+        return None
+
+    def _cut_analyze_async(self, path, track=None):
+        track = track or self._cut_track_of(path)
+        ap = self._cut_audio_path(path, track)
+        if not ap or self._cut_entry(path, track) is not None:
+            return
+        if track == "orig":
+            self._cut_set_status(
+                f"読み込み中… {os.path.basename(path)}")
+
+        def work():
+            try:
+                ent = self._cut_decode(ap)
+                err = None
+            except Exception as e:
+                ent, err = None, str(e)
+
+            def done():
+                if ent is not None:
+                    self.cut_cache[ap] = ent
+                    if self._cut_cur_path() == path and \
+                            self._cut_track_of(path) == track:
+                        if track == "orig":
+                            self._cut_show_current()
+                            self._cut_set_status(
+                                f"{os.path.basename(path)}"
+                                f"（{_cut_fmt_time(ent['duration'])}）"
+                                "を読み込みました")
+                        else:
+                            self._cut_wave_draw()
+                            self._cut_sel_sync()
+                else:
+                    self._cut_set_status(
+                        f"読み込めませんでした: "
+                        f"{os.path.basename(path)}（{err}）")
+                    if self._cut_cur_path() == path:
+                        self._cut_wave_draw()
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cut_duration(self, path=None, track=None):
+        path = path or self._cut_cur_path()
+        if not path:
+            return 0.0
+        ent = self._cut_entry(path, track)
+        if ent:
+            return ent["duration"]
+        # トラック解析中でも長さは元音声と同じなのでそちらで代用
+        ent = self._cut_entry(path, "orig")
+        return ent["duration"] if ent else 0.0
+
+    def _cut_show_current(self):
+        path = self._cut_cur_path()
+        self.cut_view = [0.0, 0.0]
+        self.cut_cursor = 0.0
+        self._cut_sep_refresh_ui()
+        if path is None:
+            self.cut_sel = [0.0, 0.0]
+            try:
+                self.cut_time_label.configure(
+                    text="ファイルを追加してね")
+            except Exception:
+                pass
+            self._cut_sel_sync()
+            self._cut_wave_draw()
+            self._cut_vid_refresh()
+            return
+        ent = self._cut_entry(path)
+        if ent is None:
+            if self._cut_duration(path) <= 0:
+                self.cut_sel = [0.0, 0.0]
+            self._cut_sel_sync()
+            self._cut_wave_draw()
+            self._cut_analyze_async(path)
+            self._cut_vid_refresh()
+            return
+        # 選択が範囲外なら全体を選択しておく
+        if self.cut_sel[1] <= self.cut_sel[0] or \
+                self.cut_sel[1] > ent["duration"] + 0.01:
+            self.cut_sel = [0.0, ent["duration"]]
+        self._cut_sel_sync()
+        self._cut_wave_draw()
+        self._cut_vid_refresh()
+
+    # ----- カット編集: 波形表示と選択 -----
+    def _cut_view_range(self):
+        dur = self._cut_duration()
+        if dur <= 0:
+            return 0.0, 1.0
+        v0, v1 = self.cut_view
+        if v1 <= v0 or v1 - v0 >= dur:
+            return 0.0, dur
+        v0 = max(0.0, min(v0, dur - (v1 - v0)))
+        return v0, v0 + (v1 - v0)
+
+    def _cut_wave_draw(self):
+        cv = getattr(self, "cut_wave", None)
+        if cv is None:
+            return
+        try:
+            if not cv.winfo_exists():
+                return
+            w = cv.winfo_width()
+            h = cv.winfo_height()
+        except Exception:
+            return
+        if w <= 1:
+            w = 720
+        if h <= 1:
+            h = 140
+        cv.delete("all")
+        cv.create_rectangle(0, 0, w, h, fill=ENTRY_BG, outline="")
+        path = self._cut_cur_path()
+        ent = self._cut_entry(path) if path else None
+        if ent is None:
+            cv.create_text(
+                w // 2, h // 2,
+                text="ファイルを追加してね" if path is None
+                else "読み込み中…",
+                fill=SUB, font=("Yu Gothic UI", 12))
+            self._cut_map_draw()
+            return
+        dur = ent["duration"]
+        v0, v1 = self._cut_view_range()
+        span = max(0.01, v1 - v0)
+
+        def x_of(sec):
+            return (sec - v0) / span * w
+        # 選択範囲の背景
+        s0, s1 = self.cut_sel
+        if s1 > s0:
+            cv.create_rectangle(
+                max(0, x_of(s0)), 0, min(w, x_of(s1)), h,
+                fill=SEL_BG, outline="")
+        mid = h // 2
+        cv.create_line(0, mid, w, mid, fill=BORDER)
+        peaks = ent["peaks"]
+        npk = len(peaks)
+        for x in range(w):
+            sec = v0 + span * x / w
+            idx = int(sec / dur * npk) if dur > 0 else 0
+            idx = max(0, min(npk - 1, idx))
+            bh = max(1.0, peaks[idx] * (mid - 14))
+            color = ACCENT if s0 <= sec <= s1 and s1 > s0 else SUB
+            cv.create_line(x, mid - bh, x, mid + bh, fill=color)
+        # 追加済み区間を紫の枠で囲う (表示中ファイルの分だけ)。
+        # 重なる区間は枠を少しずらして全部見えるようにする。
+        _lanes = []
+        for _idx, _s in enumerate(self.cut_segments, 1):
+            if _s["path"] != path or _s["end"] <= v0 \
+                    or _s["start"] >= v1:
+                continue
+            _lane = 0
+            for _ls, _le, _ll in _lanes:
+                if _s["start"] < _le and _ls < _s["end"]:
+                    _lane = max(_lane, _ll + 1)
+            _lanes.append((_s["start"], _s["end"], _lane))
+            _in = 3 + min(_lane, 3) * 3
+            _x0 = max(0.0, x_of(_s["start"]))
+            _x1 = min(float(w), x_of(_s["end"]))
+            if _x1 - _x0 < 2:
+                _x1 = _x0 + 2
+            # 今のトラックの区間は濃い紫、他トラックは薄い紫
+            _same = _cut_seg_track(_s) == self._cut_track_of(path)
+            cv.create_rectangle(
+                _x0, _in, _x1, h - 18 - min(_lane, 3) * 3,
+                fill=CUT_SEG_FILL,
+                stipple="gray12" if _same else "gray25",
+                outline=CUT_SEG_PURPLE if _same else "#6D5A8F",
+                width=2 if _same else 1)
+            if _x1 - _x0 >= 20 and _s["start"] >= v0:
+                cv.create_text(
+                    _x0 + 4, _in + 2, text=str(_idx),
+                    fill=CUT_SEG_LABEL if _same else "#9A8AB5",
+                    anchor="nw",
+                    font=("Yu Gothic UI", 9, "bold"))
+        # 選択端とカーソル
+        for sec, color in ((s0, ACCENT), (s1, ACCENT),
+                           (self.cut_cursor, "#FFFFFF")):
+            if v0 <= sec <= v1 and (sec > 0 or color == ACCENT):
+                x = x_of(sec)
+                cv.create_line(x, 0, x, h, fill=color)
+        # 時間目盛り (表示範囲を4分割)
+        for i in range(5):
+            sec = v0 + span * i / 4
+            x = min(w - 2, max(2, x_of(sec)))
+            anchor = "w" if i == 0 else ("e" if i == 4 else "center")
+            cv.create_text(x, h - 8, text=_cut_fmt_time(sec),
+                           fill=SUB, anchor=anchor,
+                           font=("Yu Gothic UI", 9))
+        # 再生位置の赤ラインは一番上に描く
+        self._cut_draw_play_line()
+        self._cut_map_draw()
+
+    def _cut_wave_sec(self, x):
+        cv = self.cut_wave
+        w = max(1, cv.winfo_width())
+        v0, v1 = self._cut_view_range()
+        sec = v0 + (v1 - v0) * max(0.0, min(1.0, x / w))
+        return max(0.0, min(self._cut_duration(), sec))
+
+    def _cut_wave_press(self, event):
+        if self._cut_cur_path() is None:
+            return
+        # 再生中の赤バーの近くを掴んだらシークドラッグ
+        # (範囲選択ドラッグとは競合させない)
+        line_x = self._cut_play_line_x()
+        if line_x is not None:
+            grab = 10 if event.y <= 14 else 7
+            if abs(event.x - line_x) <= grab:
+                bounds = self._cut_seek_bounds()
+                if bounds is not None:
+                    lo, hi, span = bounds
+                    sec = max(lo, min(hi,
+                                      self._cut_wave_sec(event.x)))
+                    self._cut_seek_drag = {
+                        "sec": sec, "lo": lo, "hi": hi,
+                        "span": dict(span) if span else None}
+                    self._cut_drag_x = None
+                    self._cut_draw_play_line()
+                    return
+        sec = self._cut_wave_sec(event.x)
+        self._cut_drag_x = event.x
+        self.cut_cursor = sec
+        self.cut_sel = [sec, sec]
+        self._cut_sel_sync()
+        self._cut_wave_draw()
+
+    def _cut_wave_motion(self, event):
+        drag = getattr(self, "_cut_seek_drag", None)
+        if drag is not None:
+            # ドラッグ中は赤バーがマウスに付いてくる。
+            # 音のシークは離したときに行う。
+            drag["sec"] = max(drag["lo"], min(
+                drag["hi"], self._cut_wave_sec(event.x)))
+            self._cut_draw_play_line()
+            self._cut_vid_static(drag["sec"], force=True)
+            return
+        if self._cut_drag_x is None:
+            return
+        sec = self._cut_wave_sec(event.x)
+        a = self._cut_wave_sec(self._cut_drag_x)
+        self.cut_sel = [min(a, sec), max(a, sec)]
+        self.cut_cursor = sec
+        self._cut_sel_sync()
+        if not getattr(self, "_cut_draw_pending", False):
+            self._cut_draw_pending = True
+
+            def _draw():
+                self._cut_draw_pending = False
+                self._cut_wave_draw()
+            try:
+                self.after_idle(_draw)
+            except Exception:
+                self._cut_draw_pending = False
+
+    def _cut_wave_release(self, event):
+        drag = getattr(self, "_cut_seek_drag", None)
+        if drag is not None:
+            self._cut_seek_drag = None
+            self._cut_seek_to(drag["sec"], drag.get("span"))
+            return
+        if self._cut_drag_x is not None and \
+                abs(event.x - self._cut_drag_x) < 3:
+            sec = self._cut_wave_sec(event.x)
+            self.cut_cursor = sec
+            self.cut_sel = [sec, sec]
+            self._cut_sel_sync()
+            self._cut_wave_draw()
+        self._cut_drag_x = None
+
+    def _cut_wave_hover(self, event):
+        # 赤バーの上では掴めるカーソルにする
+        try:
+            line_x = self._cut_play_line_x()
+            near = line_x is not None and \
+                abs(event.x - line_x) <= \
+                (10 if event.y <= 14 else 7)
+            self.cut_wave.configure(
+                cursor="sb_h_double_arrow" if near else "")
+        except Exception:
+            pass
+
+    def _cut_wave_wheel(self, event):
+        # ホイールでカーソル位置中心にズーム
+        sec = self._cut_wave_sec(event.x)
+        self.cut_cursor = sec
+        self._cut_zoom(0.7 if event.delta > 0 else 1.4,
+                       center=sec)
+        return "break"
+
+    def _cut_zoom(self, factor, center=None):
+        dur = self._cut_duration()
+        if dur <= 0:
+            return
+        v0, v1 = self._cut_view_range()
+        span = (v1 - v0) * factor
+        span = max(0.5, min(dur, span))
+        if center is None:
+            s0, s1 = self.cut_sel
+            center = (s0 + s1) / 2 if s1 > s0 else (v0 + v1) / 2
+        nv0 = max(0.0, min(center - span / 2, dur - span))
+        self.cut_view = [nv0, nv0 + span]
+        self._cut_wave_draw()
+        self._cut_sel_sync()
+
+    def _cut_zoom_fit(self):
+        self.cut_view = [0.0, 0.0]
+        self._cut_wave_draw()
+        self._cut_sel_sync()
+
+    def _cut_pan(self, frac):
+        dur = self._cut_duration()
+        if dur <= 0:
+            return
+        v0, v1 = self._cut_view_range()
+        span = v1 - v0
+        if span >= dur:
+            return
+        nv0 = max(0.0, min(v0 + span * frac, dur - span))
+        self.cut_view = [nv0, nv0 + span]
+        self._cut_wave_draw()
+        self._cut_sel_sync()
+
+    # ----- カット編集: 全体マップ (ミニマップ) -----
+    def _cut_map_draw(self):
+        cv = getattr(self, "cut_map", None)
+        if cv is None:
+            return
+        try:
+            if not cv.winfo_exists():
+                return
+            w = cv.winfo_width()
+            h = cv.winfo_height()
+        except Exception:
+            return
+        if w <= 1:
+            w = 720
+        if h <= 1:
+            h = 34
+        cv.delete("all")
+        cv.create_rectangle(0, 0, w, h, fill=ENTRY_BG, outline="")
+        path = self._cut_cur_path()
+        ent = self._cut_entry(path) if path else None
+        self._cut_map_rect = None
+        if ent is None:
+            cv.create_text(6, h // 2, text="全体", fill=SUB,
+                           anchor="w", font=("Yu Gothic UI", 9))
+            return
+        dur = ent["duration"]
+        if dur <= 0:
+            return
+
+        def x_of(sec):
+            return _cut_map_x(sec, dur, w)
+        # 選択範囲の背景
+        s0, s1 = self.cut_sel
+        if s1 > s0:
+            cv.create_rectangle(x_of(s0), 0, x_of(s1), h,
+                                fill=SEL_BG, outline="")
+        # ミニ波形
+        mid = h // 2
+        peaks = ent["peaks"]
+        npk = len(peaks)
+        for x in range(w):
+            idx = int(x / w * npk)
+            idx = max(0, min(npk - 1, idx))
+            bh = max(1.0, peaks[idx] * (mid - 3))
+            cv.create_line(x, mid - bh, x, mid + bh, fill=SUB)
+        # 追加済み区間は紫 (他トラックは薄く)
+        for s in self.cut_segments:
+            if s["path"] != path:
+                continue
+            x0 = x_of(s["start"])
+            x1 = max(x0 + 2, x_of(s["end"]))
+            _same = _cut_seg_track(s) == self._cut_track_of(path)
+            cv.create_rectangle(
+                x0, 2, x1, h - 2, fill=CUT_SEG_FILL,
+                stipple="gray25",
+                outline=CUT_SEG_PURPLE if _same else "#6D5A8F",
+                width=1)
+        # 表示範囲の外を暗くして、枠で今のズーム位置を示す
+        v0, v1 = self._cut_view_range()
+        rx0, rx1 = x_of(v0), x_of(v1)
+        if rx0 > 0:
+            cv.create_rectangle(0, 0, rx0, h, fill=ENTRY_BG,
+                                stipple="gray50", outline="")
+        if rx1 < w:
+            cv.create_rectangle(rx1, 0, w, h, fill=ENTRY_BG,
+                                stipple="gray50", outline="")
+        cv.create_rectangle(rx0, 1, max(rx0 + 3, rx1), h - 1,
+                            outline=ACCENT, width=2)
+        self._cut_map_rect = (rx0, rx1, w, h)
+        cv.create_text(6, 2, text="全体", fill=SUB, anchor="nw",
+                       font=("Yu Gothic UI", 8))
+        self._cut_map_tick_draw()
+
+    def _cut_map_tick_draw(self):
+        # 全体マップ上の赤い再生位置 (タイマーから安く更新)
+        cv = getattr(self, "cut_map", None)
+        if cv is None:
+            return
+        try:
+            if not cv.winfo_exists():
+                return
+            w = cv.winfo_width()
+            h = cv.winfo_height()
+            cv.delete("cut_map_tick")
+        except Exception:
+            return
+        if w <= 1:
+            return
+        dur = self._cut_duration()
+        if dur <= 0:
+            return
+        drag = getattr(self, "_cut_seek_drag", None)
+        if drag is not None:
+            sec = drag["sec"]
+        else:
+            pos = self._cut_play_pos()
+            if pos is None or pos[0] != self._cut_cur_path():
+                return
+            sec = pos[1]
+        x = _cut_map_x(sec, dur, w)
+        cv.create_line(x, 0, x, h, fill=CUT_PLAY_RED, width=2,
+                       tags="cut_map_tick")
+
+    def _cut_map_sec_at(self, x):
+        cv = self.cut_map
+        w = max(1, cv.winfo_width())
+        return _cut_map_sec(x, self._cut_duration(), w)
+
+    def _cut_map_set_view(self, v0, v1):
+        dur = self._cut_duration()
+        if dur <= 0:
+            return
+        span = max(0.5, min(v1 - v0, dur))
+        nv0, nv1 = _cut_clamp_view(v0, span, dur)
+        self.cut_view = [nv0, nv1]
+        self._cut_wave_draw()
+        self._cut_sel_sync()
+
+    def _cut_map_press(self, event):
+        dur = self._cut_duration()
+        if dur <= 0:
+            return
+        v0, v1 = self._cut_view_range()
+        span = v1 - v0
+        sec = self._cut_map_sec_at(event.x)
+        rect = getattr(self, "_cut_map_rect", None)
+        mode = None
+        if rect is not None and span < dur - 0.01:
+            rx0, rx1 = rect[0], rect[1]
+            if rx1 - rx0 >= 14 and abs(event.x - rx0) <= 5:
+                mode = "left"
+            elif rx1 - rx0 >= 14 and abs(event.x - rx1) <= 5:
+                mode = "right"
+            elif rx0 <= event.x <= rx1:
+                mode = "pan"
+        if mode is None:
+            # 枠の外をクリック: その位置を中心に表示を移して
+            # そのままドラッグで動かせるようにする
+            nv0, _nv1 = _cut_clamp_view(sec - span / 2, span, dur)
+            self._cut_map_set_view(nv0, nv0 + span)
+            mode = "pan"
+            v0 = nv0
+        self._cut_map_drag = {"mode": mode,
+                              "grab": sec - v0,
+                              "v0": v0, "v1": v1}
+
+    def _cut_map_motion(self, event):
+        drag = getattr(self, "_cut_map_drag", None)
+        if drag is None:
+            return
+        dur = self._cut_duration()
+        if dur <= 0:
+            return
+        sec = self._cut_map_sec_at(event.x)
+        v0, v1 = self._cut_view_range()
+        if drag["mode"] == "pan":
+            span = v1 - v0
+            nv0, _ = _cut_clamp_view(sec - drag["grab"], span, dur)
+            self._cut_map_set_view(nv0, nv0 + span)
+        elif drag["mode"] == "left":
+            nv0 = max(0.0, min(sec, v1 - 0.5))
+            self._cut_map_set_view(nv0, v1)
+        elif drag["mode"] == "right":
+            nv1 = min(dur, max(sec, v0 + 0.5))
+            self._cut_map_set_view(v0, nv1)
+
+    def _cut_map_release(self, _event=None):
+        self._cut_map_drag = None
+
+    def _cut_map_hover(self, event):
+        try:
+            rect = getattr(self, "_cut_map_rect", None)
+            cur = ""
+            if rect is not None and self._cut_duration() > 0:
+                rx0, rx1 = rect[0], rect[1]
+                if rx0 - 5 <= event.x <= rx1 + 5:
+                    cur = "sb_h_double_arrow"
+            self.cut_map.configure(cursor=cur)
+        except Exception:
+            pass
+
+    def _cut_map_wheel(self, event):
+        if self._cut_duration() <= 0:
+            return "break"
+        sec = self._cut_map_sec_at(event.x)
+        self._cut_zoom(0.7 if event.delta > 0 else 1.4,
+                       center=sec)
+        return "break"
+
+    def _cut_sel_sync(self):
+        s0, s1 = self.cut_sel
+        path = self._cut_cur_path()
+        dur = self._cut_duration()
+        try:
+            for ent, val in ((self.cut_start_entry, s0),
+                             (self.cut_end_entry, s1)):
+                ent.delete(0, "end")
+                ent.insert(0, _cut_fmt_time(val))
+        except Exception:
+            pass
+        try:
+            if path is None:
+                text = "ファイルを追加してね"
+            elif dur <= 0:
+                text = f"{os.path.basename(path)}（読み込み中…）"
+            else:
+                v0, v1 = self._cut_view_range()
+                zoom = "" if v1 - v0 >= dur - 0.01 else \
+                    f"　表示 {_cut_fmt_time(v0)}–{_cut_fmt_time(v1)}"
+                _trk = self._cut_track_of(path)
+                _tmark = (f" [{_cut_track_label(_trk)}]"
+                          if _trk != "orig" else "")
+                if s1 > s0:
+                    text = (f"{os.path.basename(path)}{_tmark}"
+                            f"（長さ {_cut_fmt_time(dur)}）　"
+                            f"選択 {_cut_fmt_time(s0)}–"
+                            f"{_cut_fmt_time(s1)}"
+                            f"（{s1 - s0:.1f}秒）{zoom}")
+                else:
+                    text = (f"{os.path.basename(path)}{_tmark}"
+                            f"（長さ {_cut_fmt_time(dur)}）　"
+                            f"位置 {_cut_fmt_time(self.cut_cursor)}"
+                            f"{zoom}")
+            self.cut_time_label.configure(text=text)
+        except Exception:
+            pass
+        if not getattr(self, "cut_play", None):
+            self._cut_vid_static(s0 if s1 > s0 else self.cut_cursor)
+
+    def _cut_entries_apply(self):
+        dur = self._cut_duration()
+        if dur <= 0:
+            return
+        s0 = _cut_parse_time(self.cut_start_entry.get())
+        s1 = _cut_parse_time(self.cut_end_entry.get())
+        if s0 is None or s1 is None:
+            self._cut_set_status(
+                "時刻は 1:23.4 のような形で入れてね")
+            self._cut_sel_sync()
+            return
+        s0 = max(0.0, min(s0, dur))
+        s1 = max(0.0, min(s1, dur))
+        if s1 < s0:
+            s0, s1 = s1, s0
+        self.cut_sel = [s0, s1]
+        self.cut_cursor = s0
+        self._cut_sel_sync()
+        self._cut_wave_draw()
+
+    # ----- カット編集: 再生 (赤ライン付き) -----
+    # winsound は再生位置を返さないので、開始時刻からの経過で
+    # 位置を推定して赤ラインを動かす (2026-12-13 Suzu 依頼)。
+    def _cut_play_clear(self):
+        """赤ラインのタイマーと状態だけ消す (音は止めない)。"""
+        after_id = getattr(self, "_cut_play_after", None)
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+            self._cut_play_after = None
+        self.cut_play = None
+        self._cut_seek_drag = None
+        self._cut_vid_stop_pipe()
+        for attr, tag in (("cut_wave", "cut_play_line"),
+                          ("cut_map", "cut_map_tick")):
+            try:
+                cv = getattr(self, attr, None)
+                if cv is not None and cv.winfo_exists():
+                    cv.delete(tag)
+            except Exception:
+                pass
+
+    def _cut_stop_playback(self):
+        """カット編集の再生を止めて赤ラインを消す。"""
+        self._cut_play_token = \
+            getattr(self, "_cut_play_token", 0) + 1
+        self._cut_play_clear()
+        self._stop_sound()
+        self._cut_vid_refresh()
+
+    def _cut_play_span(self):
+        """いま鳴っている区間 (span, ファイル内秒)。無ければ None。"""
+        play = getattr(self, "cut_play", None)
+        if not play:
+            return None
+        elapsed = time.monotonic() - play["t0"]
+        for span in play["spans"]:
+            off = span["offset"]
+            end = span["end"]
+            length = (end - span["start"]) if end is not None \
+                else None
+            if elapsed < off:
+                return None  # 繋ぎの無音の最中
+            if length is None or elapsed < off + length:
+                return span, span["start"] + (elapsed - off)
+        return None
+
+    def _cut_play_pos(self):
+        """いま鳴っている場所 (path, 秒)。無音の繋ぎ等は None。"""
+        got = self._cut_play_span()
+        if got is None:
+            return None
+        span, sec = got
+        return span["path"], sec
+
+    def _cut_play_line_x(self):
+        """波形上の赤バーの x。表示外/停止中は None。"""
+        drag = getattr(self, "_cut_seek_drag", None)
+        if drag is not None:
+            sec = drag["sec"]
+        else:
+            pos = self._cut_play_pos()
+            if pos is None or pos[0] != self._cut_cur_path():
+                return None
+            sec = pos[1]
+        v0, v1 = self._cut_view_range()
+        if not (v0 <= sec <= v1):
+            return None
+        try:
+            w = self.cut_wave.winfo_width()
+        except Exception:
+            return None
+        if w <= 1:
+            w = 720
+        return (sec - v0) / max(0.01, v1 - v0) * w
+
+    def _cut_seek_bounds(self):
+        """赤バーを動かせる範囲 (下限, 上限, 現在区間)。"""
+        play = getattr(self, "cut_play", None)
+        if not play:
+            return None
+        got = self._cut_play_span()
+        if got is None:
+            return None
+        span, _sec = got
+        if span["path"] != self._cut_cur_path():
+            return None
+        info = play.get("seek") or {}
+        if info.get("kind") == "range":
+            lo, hi = info["start"], info["end"]
+        else:
+            # 試聴中は今鳴っている区間の中で動かせる
+            lo = span["start"]
+            hi = span["end"]
+            if hi is None:
+                hi = self._cut_duration(span["path"])
+        if hi is None or hi - lo < 0.1:
+            return None
+        return lo, max(lo, hi - 0.05), span
+
+    def _cut_play_extract(self, src, start, dur, spans, total,
+                          seek_info, status=None):
+        """src の start から dur 秒を切り出して再生する (シーク用)。"""
+        ff = self._ffmpeg_gui()
+        if not ff:
+            self._mod_msg_dialog("VOXFORGE",
+                                 "ffmpegが見つかりません")
+            return False
+        self._cut_stop_playback()
+        token = self._cut_play_token
+        if status:
+            self._cut_set_status(status)
+
+        def work():
+            try:
+                workdir = os.path.join(BASE, "work", "_cut")
+                os.makedirs(workdir, exist_ok=True)
+                tmp = os.path.join(
+                    workdir,
+                    "cut_seek_%d.wav" % int(time.time() * 1000))
+                r = subprocess.run(
+                    [ff, "-y", "-v", "error", "-ss", f"{start:.3f}",
+                     "-t", f"{dur:.3f}", "-i", src,
+                     "-ac", "2", "-ar", "44100", tmp],
+                    capture_output=True,
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=300)
+                if r.returncode == 0 and os.path.exists(tmp):
+                    self.after(0, lambda: self._cut_play_wav_tracked(
+                        tmp, spans, total, token, seek_info))
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _cut_seek_to(self, sec, span=None):
+        """赤バーを離した位置から再生し直す。"""
+        play = getattr(self, "cut_play", None)
+        if not play:
+            self._cut_draw_play_line()
+            return False
+        info = play.get("seek") or {}
+        kind = info.get("kind")
+        if kind == "range":
+            path = info["path"]
+            lo, hi = info["start"], info["end"]
+            new_start = max(lo, min(sec, hi - 0.05))
+            spans = [{"offset": 0.0, "path": path,
+                      "start": new_start, "end": hi}]
+            return self._cut_play_extract(
+                info.get("src") or path, new_start,
+                hi - new_start, spans,
+                hi - new_start, info,
+                status=f"再生中: {_cut_fmt_time(new_start)} から")
+        if kind == "preview" and span is not None:
+            # ファイル内秒 -> 試聴全体の位置へ換算して飛ぶ
+            base = info.get("base", 0.0)
+            total_all = info["total_all"]
+            target = base + span["offset"] + (sec - span["start"])
+            target = max(0.0, min(target, total_all - 0.1))
+            spans = _cut_shift_spans(info["spans_all"], target)
+            new_info = dict(info, base=target)
+            return self._cut_play_extract(
+                info["tmp"], target, total_all - target, spans,
+                total_all - target, new_info,
+                status="繋げた結果を再生中…")
+        self._cut_draw_play_line()
+        return False
+
+    def _cut_draw_play_line(self):
+        cv = getattr(self, "cut_wave", None)
+        if cv is None:
+            return
+        try:
+            if not cv.winfo_exists():
+                return
+            w = cv.winfo_width()
+            h = cv.winfo_height()
+        except Exception:
+            return
+        if w <= 1:
+            w = 720
+        if h <= 1:
+            h = 140
+        try:
+            cv.delete("cut_play_line")
+        except Exception:
+            return
+        drag = getattr(self, "_cut_seek_drag", None)
+        if drag is not None:
+            sec = drag["sec"]
+        else:
+            pos = self._cut_play_pos()
+            if pos is None:
+                self._cut_map_tick_draw()
+                return
+            path, sec = pos
+            if path != self._cut_cur_path():
+                self._cut_map_tick_draw()
+                return  # 別ファイルの区間を再生中は出さない
+        v0, v1 = self._cut_view_range()
+        if not (v0 <= sec <= v1):
+            self._cut_map_tick_draw()
+            return  # 表示範囲の外は描かない (自動スクロールしない)
+        x = (sec - v0) / max(0.01, v1 - v0) * w
+        cv.create_line(x, 0, x, h, fill=CUT_PLAY_RED, width=2,
+                       tags="cut_play_line")
+        cv.create_polygon(x - 5, 0, x + 5, 0, x, 8,
+                          fill=CUT_PLAY_RED, outline="",
+                          tags="cut_play_line")
+        if drag is not None:
+            # ドラッグ中は飛び先の時刻を出す
+            label = _cut_fmt_time(sec)
+            lx = min(max(x + 8, 34), w - 34)
+            cv.create_rectangle(lx - 32, 10, lx + 32, 28,
+                                fill=PANEL, outline=CUT_PLAY_RED,
+                                tags="cut_play_line")
+            cv.create_text(lx, 19, text=label, fill=TEXT,
+                           font=("Yu Gothic UI", 10, "bold"),
+                           tags="cut_play_line")
+        self._cut_map_tick_draw()
+
+    def _cut_play_tick(self):
+        self._cut_play_after = None
+        play = getattr(self, "cut_play", None)
+        if not play:
+            return
+        total = play["total"]
+        if getattr(self, "_cut_seek_drag", None) is not None:
+            # ドラッグ中は音が終わっても状態を残して
+            # 離した位置から再生し直せるようにする
+            self._cut_draw_play_line()
+            try:
+                self._cut_play_after = self.after(
+                    40, self._cut_play_tick)
+            except Exception:
+                self._cut_play_after = None
+            return
+        if total is not None and \
+                time.monotonic() - play["t0"] >= total:
+            # 再生終了: 赤ラインを消して再生中フラグも戻す
+            self._cut_play_clear()
+            self._now_playing = None
+            self._set_play_btn(False)
+            self._cut_vid_refresh()
+            return
+        self._cut_draw_play_line()
+        self._cut_vid_tick()
+        try:
+            self._cut_play_after = self.after(
+                40, self._cut_play_tick)
+        except Exception:
+            self._cut_play_after = None
+
+    def _cut_play_begin(self, spans, total, seek_info=None):
+        """音が鳴り始めた瞬間に呼ぶ。赤ラインの追跡を開始。"""
+        self._cut_play_clear()
+        self.cut_play = {"spans": spans, "total": total,
+                         "t0": time.monotonic(),
+                         "seek": seek_info}
+        self._cut_draw_play_line()
+        self._cut_vid_playback_start()
+        try:
+            self._cut_play_after = self.after(
+                40, self._cut_play_tick)
+        except Exception:
+            self._cut_play_after = None
+
+    def _cut_play_wav_tracked(self, tmp, spans, total, token,
+                              seek_info=None):
+        if token != getattr(self, "_cut_play_token", 0):
+            return  # 途中で停止/別の再生に切り替わった
+        if self._play_wav(tmp):
+            self._cut_play_begin(spans, total, seek_info)
+
+    def _cut_play_all(self):
+        path = self._cut_cur_path()
+        if not path:
+            return
+        src_path = self._cut_audio_path(path)
+        if not src_path:
+            self._cut_set_status("分離トラックが見つかりません")
+            return
+        dur = self._cut_duration(path)
+        spans = [{"offset": 0.0, "path": path, "start": 0.0,
+                  "end": dur if dur > 0 else None}]
+        total = dur if dur > 0 else None
+        seek_info = {"kind": "range", "path": path,
+                     "src": src_path, "start": 0.0,
+                     "end": dur} if dur > 0 else None
+        self._cut_stop_playback()
+        token = self._cut_play_token
+        self._cut_set_status(
+            f"再生中: {os.path.basename(path)}"
+            + (f" [{_cut_track_label(self._cut_track_of(path))}]"
+               if self._cut_track_of(path) != "orig" else ""))
+        if src_path.lower().endswith(".wav"):
+            if self._play_wav(src_path):
+                self._cut_play_begin(spans, total, seek_info)
+            return
+        ff = self._ffmpeg_gui()
+        if not ff:
+            self._mod_msg_dialog("VOXFORGE",
+                                 "ffmpegが見つかりません")
+            return
+
+        def work():
+            try:
+                workdir = os.path.join(BASE, "work", "_cut")
+                os.makedirs(workdir, exist_ok=True)
+                tmp = os.path.join(
+                    workdir,
+                    "cut_all_%d.wav" % int(time.time() * 1000))
+                r = subprocess.run(
+                    [ff, "-y", "-v", "error", "-i", src_path,
+                     "-ac", "2", "-ar", "44100", tmp],
+                    capture_output=True,
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=300)
+                if r.returncode == 0 and os.path.exists(tmp):
+                    self.after(0, lambda: self._cut_play_wav_tracked(
+                        tmp, spans, total, token, seek_info))
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cut_play_selection(self):
+        path = self._cut_cur_path()
+        s0, s1 = self.cut_sel
+        src_path = self._cut_audio_path(path) if path else None
+        if not path or not src_path or s1 - s0 < 0.05:
+            self._cut_set_status(
+                "再生する範囲を波形で選んでね")
+            return
+        ff = self._ffmpeg_gui()
+        if not ff:
+            self._mod_msg_dialog("VOXFORGE",
+                                 "ffmpegが見つかりません")
+            return
+        self._cut_stop_playback()
+        token = self._cut_play_token
+        spans = [{"offset": 0.0, "path": path,
+                  "start": s0, "end": s1}]
+        seek_info = {"kind": "range", "path": path,
+                     "src": src_path, "start": s0, "end": s1}
+        self._cut_set_status("選択範囲を再生中…")
+
+        def work():
+            try:
+                workdir = os.path.join(BASE, "work", "_cut")
+                os.makedirs(workdir, exist_ok=True)
+                tmp = os.path.join(
+                    workdir,
+                    "cut_play_%d.wav" % int(time.time() * 1000))
+                r = subprocess.run(
+                    [ff, "-y", "-v", "error", "-ss", f"{s0:.3f}",
+                     "-t", f"{s1 - s0:.3f}", "-i", src_path,
+                     "-ac", "2", "-ar", "44100", tmp],
+                    capture_output=True,
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=300)
+                if r.returncode == 0 and os.path.exists(tmp):
+                    self.after(0, lambda: self._cut_play_wav_tracked(
+                        tmp, spans, s1 - s0, token, seek_info))
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    # ----- カット編集: 動画プレビュー (2026-12-13 Suzu 依頼) -----
+    # Tkinter に動画は埋め込めないので、ffmpeg でフレームを
+    # 取り出して再生位置に同期表示する (12fps・位置確認用)。
+    _CUT_VID_FPS = 12
+
+    def _cut_video_cached(self, path):
+        # (既知か, 情報 or None)
+        ent = self.cut_video_info.get(path)
+        if ent is None:
+            return False, None
+        try:
+            if ent[0] != os.path.getmtime(path):
+                return False, None
+        except Exception:
+            return False, None
+        return True, ent[1]
+
+    def _cut_probe_video(self, path):
+        known, info = self._cut_video_cached(path)
+        if known:
+            return info
+        info = None
+        ff = self._ffmpeg_gui()
+        if ff:
+            try:
+                r = subprocess.run(
+                    [ff, "-hide_banner", "-i", path],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=60)
+                info = _cut_parse_video_info(
+                    (r.stderr or "") + (r.stdout or ""))
+            except Exception:
+                info = None
+        try:
+            self.cut_video_info[path] = (os.path.getmtime(path),
+                                         info)
+        except Exception:
+            pass
+        return info
+
+    def _cut_video_probe_async(self, path):
+        known, _info = self._cut_video_cached(path)
+        if known or path in self._cut_vid_probing:
+            return
+        self._cut_vid_probing.add(path)
+
+        def work():
+            info = self._cut_probe_video(path)
+
+            def done():
+                self._cut_vid_probing.discard(path)
+                self._cut_files_refresh()
+                if getattr(self, "cut_play", None):
+                    # 再生中に判明したらそのまま映像も出す
+                    self._cut_vid_playback_start()
+                elif self._cut_cur_path() == path:
+                    self._cut_vid_refresh()
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cut_vid_pane_show(self, show):
+        frame = getattr(self, "cut_vid_frame", None)
+        win = getattr(self, "cut_win", None)
+        if frame is None or win is None:
+            return
+        try:
+            if not frame.winfo_exists():
+                return
+            shown = bool(frame.winfo_ismapped())
+            if show and not shown:
+                frame.pack(side="right", fill="y", padx=(6, 0))
+                win.update_idletasks()
+                if not getattr(self, "_cut_maximized", False) \
+                        and win.winfo_width() < 1340:
+                    self._cut_vid_prev_w = win.winfo_width()
+                    win.geometry(
+                        f"1340x{win.winfo_height()}")
+            elif not show and shown:
+                frame.pack_forget()
+                win.update_idletasks()
+                prev = self._cut_vid_prev_w
+                if prev and not getattr(
+                        self, "_cut_maximized", False) \
+                        and abs(win.winfo_width() - 1340) <= 24:
+                    win.geometry(f"{prev}x{win.winfo_height()}")
+                self._cut_vid_prev_w = None
+        except Exception:
+            pass
+
+    def _cut_vid_placeholder(self, text):
+        self._cut_vid_frame_sec = None
+        try:
+            self.cut_vid_img = None
+            self.cut_vid_label.configure(image="", text=text)
+        except Exception:
+            pass
+
+    def _cut_vid_set_image(self, rgb, w, h, path, sec):
+        try:
+            if len(rgb) < w * h * 3:
+                return False
+            ppm = b"P6\n%d %d\n255\n" % (w, h) + rgb[:w * h * 3]
+            img = tk.PhotoImage(data=ppm)
+            self.cut_vid_img = img
+            self.cut_vid_label.configure(image=img, text="")
+            self._cut_vid_frame_sec = sec
+            self._cut_vid_frame_path = path
+            info = self._cut_video_cached(path)[1]
+            head = ""
+            if info:
+                head = (f"{info['width']}x{info['height']}"
+                        + (f" / {info['fps']:.0f}fps"
+                           if info.get("fps") else "")
+                        + "　")
+            self.cut_vid_info.configure(
+                text=head + _cut_fmt_time(sec) + "　"
+                + os.path.basename(path))
+            return True
+        except Exception:
+            return False
+
+    def _cut_vid_refresh(self):
+        """表示中ファイルに合わせてプレビュー枠を出し入れする。"""
+        if getattr(self, "cut_win", None) is None:
+            return
+        if getattr(self, "cut_play", None):
+            return  # 再生中は _cut_vid_tick が管理する
+        path = self._cut_cur_path()
+        if path is None:
+            self._cut_vid_pane_show(False)
+            return
+        known, info = self._cut_video_cached(path)
+        if not known:
+            self._cut_video_probe_async(path)
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".mp4", ".mov", ".mkv", ".webm"):
+                self._cut_vid_pane_show(True)
+                self._cut_vid_placeholder("映像を読み込み中…")
+            else:
+                self._cut_vid_pane_show(False)
+            return
+        if not info:
+            self._cut_vid_pane_show(False)
+            return
+        self._cut_vid_pane_show(True)
+        s0, s1 = self.cut_sel
+        self._cut_vid_static(s0 if s1 > s0 else self.cut_cursor,
+                             path)
+
+    def _cut_vid_static(self, sec, path=None, force=False):
+        """停止中に sec のフレームを1枚出す (デバウンス付き)。"""
+        path = path or self._cut_cur_path()
+        if not path:
+            return
+        known, info = self._cut_video_cached(path)
+        if not known:
+            self._cut_video_probe_async(path)
+            return
+        if not info:
+            return
+        if getattr(self, "cut_play", None) and not force:
+            return
+        sec = max(0.0, float(sec))
+        key = (path, round(sec * 10))
+        if key == self._cut_vid_static_key and \
+                self._cut_vid_frame_sec is not None:
+            return
+        after_id = self._cut_vid_static_after
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+
+        def fire():
+            self._cut_vid_static_after = None
+            self._cut_vid_static_key = key
+            w, h = _cut_frame_size(info["width"], info["height"])
+            ff = self._ffmpeg_gui()
+            if not ff:
+                return
+
+            def work():
+                rgb = None
+                try:
+                    r = subprocess.run(
+                        _cut_frame_cmd(ff, path, sec, w, h),
+                        capture_output=True,
+                        creationflags=getattr(
+                            subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=60)
+                    if r.returncode == 0:
+                        rgb = r.stdout
+                except Exception:
+                    rgb = None
+                if rgb:
+                    try:
+                        self.after(0, lambda: (
+                            self._cut_vid_static_key == key
+                            and self._cut_vid_set_image(
+                                rgb, w, h, path, sec)))
+                    except Exception:
+                        pass
+            threading.Thread(target=work, daemon=True).start()
+        try:
+            self._cut_vid_static_after = self.after(120, fire)
+        except Exception:
+            self._cut_vid_static_after = None
+
+    def _cut_vid_stop_pipe(self):
+        self._cut_vid_token = getattr(self, "_cut_vid_token", 0) + 1
+        proc = getattr(self, "_cut_vid_proc", None)
+        self._cut_vid_proc = None
+        self._cut_vid_state = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def _cut_vid_start_pipe(self, path, start_sec, span_key):
+        info = self._cut_video_cached(path)[1]
+        ff = self._ffmpeg_gui()
+        if not info or not ff:
+            return False
+        self._cut_vid_stop_pipe()
+        token = self._cut_vid_token
+        w, h = _cut_frame_size(info["width"], info["height"])
+        fps = self._CUT_VID_FPS
+        try:
+            proc = subprocess.Popen(
+                _cut_frame_cmd(ff, path, start_sec, w, h, fps=fps),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            return False
+        self._cut_vid_proc = proc
+        self._cut_vid_state = {
+            "path": path, "start": start_sec, "fps": fps,
+            "span_key": span_key, "w": w, "h": h,
+            "t0": time.monotonic(), "last_restart": time.monotonic()}
+        self._cut_vid_static_key = None
+        q = self._cut_vid_queue
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except Exception:
+                break
+        frame_bytes = w * h * 3
+
+        def reader():
+            idx = 0
+            t_start = time.monotonic()
+            try:
+                while token == self._cut_vid_token:
+                    buf = b""
+                    while len(buf) < frame_bytes:
+                        chunk = proc.stdout.read(
+                            frame_bytes - len(buf))
+                        if not chunk:
+                            return
+                        buf += chunk
+                    # 実時間に合わせて流す (ffmpeg は速く出すため)
+                    deadline = t_start + idx / fps
+                    wait = deadline - time.monotonic()
+                    if wait > 0:
+                        time.sleep(min(wait, 0.5))
+                    elif wait < -0.75:
+                        idx += 1
+                        continue  # 遅れた分は捨てて追いつく
+                    try:
+                        q.put_nowait((token, idx, buf))
+                    except Exception:
+                        try:
+                            q.get_nowait()
+                            q.put_nowait((token, idx, buf))
+                        except Exception:
+                            pass
+                    idx += 1
+            except Exception:
+                pass
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+        threading.Thread(target=reader, daemon=True).start()
+        return True
+
+    def _cut_vid_playback_start(self):
+        """再生開始/区間切替時に映像側を合わせる。"""
+        got = self._cut_play_span()
+        if got is None:
+            return
+        span, sec = got
+        path = span["path"]
+        known, info = self._cut_video_cached(path)
+        if not known:
+            self._cut_video_probe_async(path)
+            return
+        span_key = (path, span["offset"], span["start"])
+        state = self._cut_vid_state
+        if info:
+            self._cut_vid_pane_show(True)
+            if state and state["span_key"] == span_key and \
+                    self._cut_vid_proc is not None:
+                return
+            self._cut_vid_start_pipe(path, sec, span_key)
+        else:
+            # 音声だけの区間: 枠が出ているときは黒+名前
+            self._cut_vid_stop_pipe()
+            frame = getattr(self, "cut_vid_frame", None)
+            try:
+                if frame is not None and frame.winfo_ismapped():
+                    self._cut_vid_placeholder(
+                        "（音声だけの区間）\n"
+                        + os.path.basename(path))
+                    self.cut_vid_info.configure(text="")
+            except Exception:
+                pass
+
+    def _cut_vid_tick(self):
+        """赤ラインのタイマーから映像を進める。"""
+        if not getattr(self, "cut_play", None):
+            return
+        got = self._cut_play_span()
+        if got is not None:
+            span, sec = got
+            span_key = (span["path"], span["offset"],
+                        span["start"])
+            state = self._cut_vid_state
+            if state is None or state["span_key"] != span_key:
+                self._cut_vid_playback_start()
+                state = self._cut_vid_state
+        else:
+            sec = None
+            state = self._cut_vid_state
+        # キューから最新フレームだけ表示
+        latest = None
+        q = self._cut_vid_queue
+        while True:
+            try:
+                item = q.get_nowait()
+            except Exception:
+                break
+            if item[0] == self._cut_vid_token:
+                latest = item
+        if latest is not None and state is not None:
+            _tok, idx, buf = latest
+            fsec = state["start"] + idx / state["fps"]
+            self._cut_vid_set_image(buf, state["w"], state["h"],
+                                    state["path"], fsec)
+        # ずれが大きくなったら現在位置から出し直す
+        if sec is not None and state is not None and \
+                self._cut_vid_frame_sec is not None and \
+                abs(sec - self._cut_vid_frame_sec) > 0.6 and \
+                time.monotonic() - state["last_restart"] > 2.0:
+            self._cut_vid_start_pipe(state["path"], sec,
+                                     state["span_key"])
+
+    # ----- カット編集: 区間リスト -----
+    def _cut_push_undo(self):
+        self.cut_undo.append([dict(s) for s in self.cut_segments])
+        if len(self.cut_undo) > 30:
+            self.cut_undo.pop(0)
+
+    def _cut_undo(self):
+        if not self.cut_undo:
+            self._cut_set_status("戻せる操作がありません")
+            return
+        self.cut_segments = self.cut_undo.pop()
+        self._cut_segments_refresh()
+        self._cut_set_status("1つ前の状態に戻しました")
+
+    def _cut_total_sec(self):
+        return sum(max(0.0, s["end"] - s["start"])
+                   for s in self.cut_segments)
+
+    def _cut_segments_refresh(self, select_idx=None):
+        try:
+            lb = self.cut_list
+            if not lb.winfo_exists():
+                return
+        except Exception:
+            return
+        lb.delete(0, "end")
+        for i, s in enumerate(self.cut_segments, 1):
+            lb.insert("end", _cut_segment_label(i, s))
+        if select_idx is not None and self.cut_segments:
+            idx = max(0, min(select_idx, len(self.cut_segments) - 1))
+            lb.selection_clear(0, "end")
+            lb.selection_set(idx)
+            lb.see(idx)
+        total = self._cut_total_sec()
+        gaps = self.cut_gap * max(0, len(self.cut_segments) - 1)
+        text = (f"合計 {_cut_fmt_total(total)}"
+                f"（{len(self.cut_segments)}区間）")
+        if gaps > 0:
+            text += f"　書き出しは約{_cut_fmt_total(total + gaps)}"
+        try:
+            self.cut_total_label.configure(text=text)
+        except Exception:
+            pass
+        # 追加/削除/並べ替え/元に戻すを紫枠へ即反映する
+        self._cut_wave_draw()
+
+    def _cut_add_selection(self):
+        path = self._cut_cur_path()
+        s0, s1 = self.cut_sel
+        if not path or s1 - s0 < 0.05:
+            self._cut_set_status(
+                "追加する範囲を波形で選んでね")
+            return
+        self._cut_push_undo()
+        track = self._cut_track_of(path)
+        self.cut_segments.append(
+            {"path": path, "start": round(s0, 3),
+             "end": round(s1, 3), "track": track})
+        self._cut_segments_refresh(len(self.cut_segments) - 1)
+        self._cut_set_status(
+            f"区間を追加しました"
+            + (f" [{_cut_track_label(track)}]"
+               if track != "orig" else "")
+            + f"（合計 {_cut_fmt_total(self._cut_total_sec())}）")
+
+    def _cut_list_index(self):
+        try:
+            sel = self.cut_list.curselection()
+        except Exception:
+            return None
+        return sel[0] if sel else None
+
+    def _cut_list_move(self, delta):
+        idx = self._cut_list_index()
+        if idx is None:
+            return
+        j = idx + delta
+        if j < 0 or j >= len(self.cut_segments):
+            return
+        self._cut_push_undo()
+        seg = self.cut_segments.pop(idx)
+        self.cut_segments.insert(j, seg)
+        self._cut_segments_refresh(j)
+
+    def _cut_list_delete(self):
+        idx = self._cut_list_index()
+        if idx is None:
+            self._cut_set_status("消す区間を選んでね")
+            return
+        self._cut_push_undo()
+        self.cut_segments.pop(idx)
+        self._cut_segments_refresh(idx)
+
+    def _cut_list_clear(self):
+        if not self.cut_segments:
+            return
+        if not self._mod_confirm_dialog(
+                "カット編集",
+                f"区間リスト（{len(self.cut_segments)}区間）を"
+                "全部消しますか？",
+                yes_text="全部消す"):
+            return
+        self._cut_push_undo()
+        self.cut_segments = []
+        self._cut_segments_refresh()
+        self._cut_set_status("区間リストを空にしました")
+
+    def _cut_list_jump(self, _event=None):
+        idx = self._cut_list_index()
+        if idx is None or idx >= len(self.cut_segments):
+            return
+        seg = self.cut_segments[idx]
+        if seg["path"] not in self.cut_files:
+            if os.path.isfile(seg["path"]):
+                self.cut_files.append(seg["path"])
+                self._cut_files_refresh()
+            else:
+                self._cut_set_status(
+                    "この区間のファイルが見つかりません")
+                return
+        self._cut_stop_playback()
+        self.cut_cur = self.cut_files.index(seg["path"])
+        # 区間のトラックに合わせて表示する
+        self.cut_track[seg["path"]] = _cut_seg_track(seg)
+        self._cut_files_refresh()
+        self.cut_sel = [seg["start"], seg["end"]]
+        self.cut_cursor = seg["start"]
+        self._cut_show_current()
+        # _cut_show_current は範囲外選択を全体に戻すので再設定
+        self.cut_sel = [seg["start"], seg["end"]]
+        self._cut_sel_sync()
+        self._cut_wave_draw()
+
+    # ----- カット編集: 無音の自動カット -----
+    def _cut_auto_silence(self, all_files):
+        if all_files:
+            targets = list(self.cut_files)
+        else:
+            path = self._cut_cur_path()
+            targets = [path] if path else []
+        if not targets:
+            self._cut_set_status("先にファイルを追加してね")
+            return
+        replace = False
+        if self.cut_segments:
+            # 「置き換える」を押したときだけ置き換え。
+            # ダイアログを閉じた場合は安全側の「足す」になる。
+            replace = self._mod_confirm_dialog(
+                "カット編集",
+                f"いまのリスト（{len(self.cut_segments)}区間）に"
+                "足しますか？\nそれとも置き換えますか？",
+                yes_text="置き換える", no_text="足す")
+        sens = self.cut_silence_sens
+        self._cut_set_status("無音を調べています…")
+
+        track_of = {p: self._cut_track_of(p) for p in targets}
+
+        def work():
+            found = []
+            errors = []
+            for path in targets:
+                try:
+                    track = track_of[path]
+                    ap = self._cut_audio_path(path, track)
+                    if not ap:
+                        raise RuntimeError("track missing")
+                    ent = self._cut_entry(path, track)
+                    if ent is None:
+                        ent = self._cut_decode(ap)
+                        self.cut_cache[ap] = ent
+                    for s0, s1 in _cut_detect_voiced_db(
+                            ent["frame_db"], ent["peak_db"], sens):
+                        found.append({"path": path,
+                                      "start": s0, "end": s1,
+                                      "track": track})
+                except Exception as e:
+                    errors.append(os.path.basename(path))
+
+            def done():
+                if not found:
+                    self._cut_set_status(
+                        "声のある部分が見つかりませんでした"
+                        "（感度を「弱め」にすると残りやすくなります）")
+                    return
+                self._cut_push_undo()
+                if replace:
+                    self.cut_segments = found
+                else:
+                    self.cut_segments.extend(found)
+                self._cut_segments_refresh(
+                    len(self.cut_segments) - 1)
+                voiced = sum(s["end"] - s["start"] for s in found)
+                msg = (f"無音カット: {len(found)}区間"
+                       f"（声の部分 合計{_cut_fmt_total(voiced)}）を"
+                       + ("置き換えました" if replace
+                          else "追加しました"))
+                if errors:
+                    msg += f"　読めなかったファイル: {len(errors)}件"
+                self._cut_set_status(msg)
+                if self._cut_cur_path() in targets:
+                    self._cut_show_current()
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    # ----- カット編集: 設定チップ -----
+    def _cut_chips_refresh(self):
+        for store, cur in (
+                (getattr(self, "cut_fmt_buttons", {}),
+                 self.cut_format),
+                (getattr(self, "cut_gap_buttons", {}),
+                 self.cut_gap),
+                (getattr(self, "cut_sens_buttons", {}),
+                 self.cut_silence_sens)):
+            for v, b in store.items():
+                try:
+                    self._chip(b, v == cur)
+                except Exception:
+                    pass
+        for btn, on in ((getattr(self, "cut_norm_btn", None),
+                         self.cut_normalize),
+                        (getattr(self, "cut_mono_btn", None),
+                         self.cut_mono)):
+            if btn is not None:
+                try:
+                    self._chip(btn, bool(on))
+                except Exception:
+                    pass
+        self._cut_sep_refresh_ui()
+
+    def _cut_set_format(self, fmt):
+        self.cut_format = fmt
+        self.settings["cut_format"] = fmt
+        save_settings(self.settings)
+        self._cut_chips_refresh()
+
+    def _cut_set_gap(self, gap):
+        self.cut_gap = float(gap)
+        self.settings["cut_gap"] = self.cut_gap
+        save_settings(self.settings)
+        self._cut_chips_refresh()
+        self._cut_segments_refresh(self._cut_list_index())
+
+    def _cut_set_sens(self, sens):
+        self.cut_silence_sens = sens
+        self.settings["cut_silence_sens"] = sens
+        save_settings(self.settings)
+        self._cut_chips_refresh()
+
+    def _cut_set_toggle(self, which):
+        if which == "normalize":
+            self.cut_normalize = not self.cut_normalize
+            self.settings["cut_normalize"] = self.cut_normalize
+            self._cut_set_status(
+                "区間ごとに音量をそろえます（ピークを-1dBに）"
+                if self.cut_normalize else "音量はそのまま書き出します")
+        else:
+            self.cut_mono = not self.cut_mono
+            self.settings["cut_mono"] = self.cut_mono
+            self._cut_set_status(
+                "モノラルで書き出します（学習用）"
+                if self.cut_mono else "ステレオで書き出します")
+        save_settings(self.settings)
+        self._cut_chips_refresh()
+
+    # ----- カット編集: 書き出し -----
+    def _cut_prepare_segments(self):
+        # 音量そろえ用に区間ごとのピークからゲインを付ける。
+        # ピークは解析済み 8kHz モノラルのフレームピークから近似。
+        # 分離トラックの区間は audio_path にステムwavを入れる
+        # (映像は元ファイルから取るので path はそのまま)。
+        segs = [dict(s) for s in self.cut_segments]
+        for seg in segs:
+            track = _cut_seg_track(seg)
+            seg["track"] = track
+            ap = self._cut_audio_path(seg["path"], track)
+            if not ap or not os.path.isfile(ap):
+                raise RuntimeError(
+                    f"分離トラックが見つかりません: "
+                    f"{os.path.basename(seg['path'])}"
+                    f" [{_cut_track_label(track)}]"
+                    "（もう一度分離してね）")
+            seg["audio_path"] = ap
+        if not self.cut_normalize:
+            return segs
+        for seg in segs:
+            try:
+                ent = self._cut_entry(seg["path"], seg["track"])
+                if ent is None:
+                    ent = self._cut_decode(seg["audio_path"])
+                    self.cut_cache[seg["audio_path"]] = ent
+                f0 = max(0, int(seg["start"] / 0.02))
+                f1 = min(len(ent["frame_peak_db"]),
+                         int(seg["end"] / 0.02) + 1)
+                if f1 > f0:
+                    peak_db = max(ent["frame_peak_db"][f0:f1])
+                    gain = -1.0 - peak_db
+                    seg["gain_db"] = round(
+                        max(-24.0, min(24.0, gain)), 2)
+            except Exception:
+                pass
+        return segs
+
+    def _cut_out_path(self):
+        stem = ""
+        try:
+            stem = self.cut_name_entry.get().strip()
+        except Exception:
+            pass
+        stem = re.sub(r'[/:*?"<>|]', "_", stem).strip(" .")
+        if not stem:
+            return _cut_unique_out_path(OUTDIR, self.cut_format)
+        base = os.path.join(OUTDIR, f"{stem}.{self.cut_format}")
+        if not os.path.exists(base):
+            return base
+        for i in range(2, 1000):
+            cand = os.path.join(
+                OUTDIR, f"{stem}_{i}.{self.cut_format}")
+            if not os.path.exists(cand):
+                return cand
+        return base
+
+    def _cut_video_codec(self, ff):
+        if self._cut_vid_codec is None:
+            self._cut_vid_codec = "mpeg4"
+            try:
+                r = subprocess.run(
+                    [ff, "-hide_banner", "-encoders"],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=30)
+                if "libx264" in (r.stdout or ""):
+                    self._cut_vid_codec = "libx264"
+            except Exception:
+                pass
+        return self._cut_vid_codec
+
+    def _cut_render(self, out_path, fmt):
+        # 書き出し/試聴共通。成功したら out_path、失敗は例外。
+        ff = self._ffmpeg_gui()
+        if not ff:
+            raise RuntimeError("ffmpegが見つかりません")
+        segs = self._cut_prepare_segments()
+        self._cut_render_note = ""
+        if fmt == "mp4":
+            n_vid = 0
+            for seg in segs:
+                seg["video"] = self._cut_probe_video(seg["path"])
+                if seg["video"]:
+                    n_vid += 1
+            if n_vid == 0:
+                self._cut_render_note = \
+                    "（映像がないので黒画面+音声です）"
+            elif n_vid < len(segs):
+                self._cut_render_note = \
+                    "（音声だけの区間は黒画面です）"
+        # 区間が多いと filter_complex がコマンドライン上限
+        # (Windows 約8191文字) を超えて WinError 206 になるため、
+        # グラフは常に一時ファイル経由で渡す (2026-12-13 128区間)
+        script_dir = os.path.join(BASE, "work", "_cut")
+        os.makedirs(script_dir, exist_ok=True)
+        script = os.path.join(
+            script_dir,
+            "cut_filter_%d.txt" % int(time.time() * 1000))
+        try:
+            if fmt == "mp4":
+                cmd = _cut_video_export_cmd(
+                    ff, segs, self.cut_gap, out_path,
+                    mono=self.cut_mono,
+                    vcodec=self._cut_video_codec(ff),
+                    filter_script=script)
+            else:
+                cmd = _cut_export_cmd(
+                    ff, segs, self.cut_gap, fmt, out_path,
+                    mono=self.cut_mono, filter_script=script)
+            r = subprocess.run(
+                cmd, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=1800)
+        finally:
+            try:
+                os.remove(script)
+            except Exception:
+                pass
+        if r.returncode != 0 or not os.path.exists(out_path):
+            tail = (r.stderr or "").strip()[-300:]
+            raise RuntimeError(tail or "ffmpegが失敗しました")
+        return out_path
+
+    def _cut_export(self):
+        if self.cut_exporting:
+            return
+        if not self.cut_segments:
+            self._mod_msg_dialog(
+                "カット編集",
+                "繋げる区間がありません。\n"
+                "波形で範囲を選んで追加するか、"
+                "無音カットを使ってね")
+            return
+        missing = [s["path"] for s in self.cut_segments
+                   if not os.path.isfile(s["path"])]
+        if missing:
+            self._mod_msg_dialog(
+                "カット編集",
+                "見つからないファイルがあります:\n"
+                + os.path.basename(missing[0]))
+            return
+        os.makedirs(OUTDIR, exist_ok=True)
+        out_path = self._cut_out_path()
+        fmt = self.cut_format
+        self.cut_exporting = True
+        try:
+            self.cut_export_btn.configure(state="disabled",
+                                          text="書き出し中…")
+        except Exception:
+            pass
+        self._cut_set_status("書き出しています…")
+
+        def work():
+            try:
+                self._cut_render(out_path, fmt)
+                err = None
+            except Exception as e:
+                err = str(e)
+
+            def done():
+                self.cut_exporting = False
+                try:
+                    self.cut_export_btn.configure(
+                        state="normal", text="書き出す")
+                except Exception:
+                    pass
+                if err:
+                    self._cut_set_status("書き出せませんでした")
+                    self._mod_msg_dialog(
+                        "カット編集",
+                        "書き出せませんでした。\n" + err)
+                    return
+                self.cut_last_export = out_path
+                try:
+                    self.cut_send_btn.configure(state="normal")
+                    # 次回用にファイル名の日時を新しくする
+                    self.cut_name_entry.delete(0, "end")
+                    self.cut_name_entry.insert(
+                        0, "カット編集_"
+                        + time.strftime("%Y%m%d_%H%M%S"))
+                except Exception:
+                    pass
+                total = self._cut_total_sec() + self.cut_gap * \
+                    max(0, len(self.cut_segments) - 1)
+                self._cut_set_status(
+                    f"書き出しました: {os.path.basename(out_path)}"
+                    f"（約{_cut_fmt_total(total)}）"
+                    + self._cut_render_note)
+                try:
+                    self._show_recent_outputs()
+                except Exception:
+                    pass
+                self._mod_msg_dialog(
+                    "カット編集",
+                    "書き出しました。\n"
+                    + os.path.basename(out_path)
+                    + f"\n（約{_cut_fmt_total(total)}、"
+                    "出力フォルダに入っています）"
+                    + ("\n" + self._cut_render_note
+                       if self._cut_render_note else ""))
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cut_preview_joined(self):
+        if not self.cut_segments:
+            self._cut_set_status("試聴する区間がありません")
+            return
+        if self.cut_exporting:
+            return
+        self._cut_stop_playback()
+        token = self._cut_play_token
+        spans = []
+        offset = 0.0
+        for i, s in enumerate(self.cut_segments):
+            if i:
+                offset += self.cut_gap
+            spans.append({"offset": offset, "path": s["path"],
+                          "start": s["start"], "end": s["end"]})
+            offset += max(0.0, s["end"] - s["start"])
+        total = offset
+        self._cut_set_status("繋げた結果を作っています…")
+
+        def work():
+            try:
+                workdir = os.path.join(BASE, "work", "_cut")
+                os.makedirs(workdir, exist_ok=True)
+                tmp = os.path.join(
+                    workdir,
+                    "cut_preview_%d.wav" % int(time.time() * 1000))
+                self._cut_render(tmp, "wav")
+                err = None
+            except Exception as e:
+                tmp, err = None, str(e)
+
+            def done():
+                if err:
+                    self._cut_set_status(
+                        "試聴を作れませんでした: " + err)
+                    return
+                seek_info = {"kind": "preview", "tmp": tmp,
+                             "spans_all": spans,
+                             "total_all": total, "base": 0.0}
+                self._cut_play_wav_tracked(
+                    tmp, spans, total, token, seek_info)
+                self._cut_set_status("繋げた結果を再生中…")
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cut_send_to_train(self):
+        path = self.cut_last_export
+        if not path or not os.path.isfile(path):
+            self._mod_msg_dialog(
+                "カット編集",
+                "先に「書き出す」でファイルを作ってね")
+            return
+        # 学習モードへ移ってから素材をセットすると素材チェックが走る
+        self._set_mode("train")
+        self._set_input(path)
+        self.status_label.configure(
+            text=f"学習素材にセットしました: "
+                 f"{os.path.basename(path)}")
+
+
+    # ----- カット編集: 声/伴奏分離 (2026-12-13 Suzu 依頼) -----
+    # 既存の分離パイプライン (engine.py --mode separate、
+    # BS-Roformer ep_317 固定) をそのまま使い、結果を
+    # work/cut_sep/<キー>/ にキャッシュして元ファイル/動画と
+    # リンクしたトラックとして切り替える。
+    def _cut_sep_dir(self, path):
+        try:
+            st = os.stat(path)
+        except Exception:
+            return None
+        key = _cut_sep_cache_key(path, st.st_size, st.st_mtime)
+        return os.path.join(BASE, "work", "cut_sep", key)
+
+    def _cut_sep_cached(self, path):
+        """分離済みなら {vocal, accomp, dir}、無ければ None。"""
+        if not path:
+            return None
+        got = self.cut_sep.get(path)
+        if got and os.path.isfile(got["vocal"]) and \
+                os.path.isfile(got["accomp"]):
+            return got
+        cache_dir = self._cut_sep_dir(path)
+        if not cache_dir:
+            return None
+        vocal = os.path.join(cache_dir, "vocal.wav")
+        accomp = os.path.join(cache_dir, "accomp.wav")
+        meta_path = os.path.join(cache_dir, "meta.json")
+        if not (os.path.isfile(vocal) and os.path.isfile(accomp)
+                and os.path.isfile(meta_path)):
+            return None
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+            st = os.stat(path)
+            if meta.get("source") != os.path.abspath(path) or \
+                    int(meta.get("size", -1)) != st.st_size or \
+                    int(meta.get("mtime", -1)) != int(st.st_mtime):
+                return None
+        except Exception:
+            return None
+        got = {"vocal": vocal, "accomp": accomp, "dir": cache_dir}
+        self.cut_sep[path] = got
+        return got
+
+    def _cut_sep_refresh_ui(self):
+        btn = getattr(self, "cut_sep_btn", None)
+        if btn is None:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+        except Exception:
+            return
+        path = self._cut_cur_path()
+        running = getattr(self, "cut_sep_proc", None) is not None
+        cached = self._cut_sep_cached(path) if path else None
+        try:
+            if running and self.cut_sep_path == path:
+                btn.configure(text="分離中…", state="disabled")
+            elif running:
+                btn.configure(text="別のファイルを分離中",
+                              state="disabled")
+            elif not path:
+                btn.configure(text="声と伴奏に分ける",
+                              state="disabled")
+            elif cached:
+                btn.configure(text="分離し直す", state="normal")
+            else:
+                btn.configure(text="声と伴奏に分ける",
+                              state="normal")
+        except Exception:
+            pass
+        track = self._cut_track_of(path) if path else "orig"
+        for v, b in getattr(self, "cut_track_buttons", {}).items():
+            try:
+                b.configure(state="normal" if v == "orig"
+                            or cached else "disabled")
+                self._chip(b, v == track)
+            except Exception:
+                pass
+        cancel = getattr(self, "cut_sep_cancel_btn", None)
+        if cancel is not None:
+            try:
+                if running:
+                    cancel.pack(side="left", padx=(4, 2),
+                                before=self.cut_sep_hint)
+                else:
+                    cancel.pack_forget()
+            except Exception:
+                pass
+        hint = getattr(self, "cut_sep_hint", None)
+        if hint is not None:
+            try:
+                if running:
+                    hint.configure(text="分離中です…")
+                elif cached:
+                    hint.configure(
+                        text="分離済み：左のボタンで切り替えできます")
+                elif path:
+                    hint.configure(
+                        text="分離するとボーカル/伴奏に"
+                             "切り替えできます")
+                else:
+                    hint.configure(text="")
+            except Exception:
+                pass
+
+    def _cut_set_track(self, track):
+        path = self._cut_cur_path()
+        if not path:
+            return
+        if track != "orig" and not self._cut_sep_cached(path):
+            self._cut_set_status(
+                "先に「声と伴奏に分ける」を押してね")
+            self._cut_sep_refresh_ui()
+            return
+        if self._cut_track_of(path) == track:
+            self._cut_sep_refresh_ui()
+            return
+        self._cut_stop_playback()
+        self.cut_track[path] = track
+        # 選択範囲・ズーム・紫枠はそのまま、波形だけ切り替える。
+        # 映像プレビューも同じタイムラインなので触らない。
+        if self._cut_entry(path, track) is None:
+            self._cut_analyze_async(path, track)
+        self._cut_wave_draw()
+        self._cut_sel_sync()
+        self._cut_sep_refresh_ui()
+        self._cut_set_status(
+            f"{_cut_track_label(track)}トラックを表示中"
+            "（このまま範囲を選んで追加できます）")
+
+    def _cut_probe_duration(self, path):
+        ff = self._ffmpeg_gui()
+        if not ff:
+            return 0.0
+        try:
+            r = subprocess.run(
+                [ff, "-hide_banner", "-i", path],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0), timeout=60)
+            m = re.search(r"Duration:\s*(\d+):(\d+):([\d.]+)",
+                          r.stderr or "")
+            if m:
+                return (int(m.group(1)) * 3600
+                        + int(m.group(2)) * 60
+                        + float(m.group(3)))
+        except Exception:
+            pass
+        return 0.0
+
+    def _cut_has_audio(self, path):
+        ff = self._ffmpeg_gui()
+        if not ff:
+            return True
+        try:
+            r = subprocess.run(
+                [ff, "-hide_banner", "-i", path],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0), timeout=60)
+            return "Audio:" in (r.stderr or "")
+        except Exception:
+            return True
+
+    def _cut_separate(self):
+        path = self._cut_cur_path()
+        if not path:
+            self._cut_set_status("先にファイルを追加してね")
+            return
+        if getattr(self, "cut_sep_proc", None):
+            self._cut_set_status("いま別のファイルを分離中です")
+            return
+        if self.proc:
+            self._mod_msg_dialog(
+                "カット編集",
+                "いまメイン画面で変換中です。\n"
+                "終わってから分離してね")
+            return
+        if not os.path.exists(VENV_PY):
+            self._mod_msg_dialog(
+                "カット編集",
+                "変換エンジンが見つかりません（venv）")
+            return
+        sep_py = os.path.join(BASE, "sep_venv", "Scripts",
+                              "python.exe")
+        sep_model = os.path.join(BASE, "sep_models",
+                                 ROFORMER_MODEL_DEFAULT)
+        if not (os.path.exists(sep_py)
+                and os.path.exists(sep_model)):
+            self._mod_msg_dialog(
+                "カット編集",
+                "高品質分離の部品が入っていません。\n"
+                "設定の「追加セットアップ」で"
+                "「高品質分離（Roformer）」を入れてください")
+            return
+        if not self._cut_has_audio(path):
+            self._mod_msg_dialog(
+                "カット編集",
+                "このファイルには音声が入っていないので"
+                "分離できません")
+            return
+        if self._cut_sep_cached(path):
+            if not self._mod_confirm_dialog(
+                    "カット編集",
+                    "このファイルは分離済みです。\n"
+                    "分離し直しますか？",
+                    yes_text="分離し直す"):
+                return
+        orphans = self._cut_sep_orphans()
+        if orphans:
+            if not self._mod_confirm_dialog(
+                    "カット編集",
+                    "別の分離がまだ動いています。\n"
+                    "（アプリを閉じても分離だけ残ることがあります）\n"
+                    "そのまま始めると GPU を取り合って両方遅く"
+                    "なります。\n古い分離を止めて始めますか？",
+                    yes_text="止めて始める"):
+                return
+            for _pid in orphans:
+                self._cut_sep_kill_tree(_pid)
+            time.sleep(1.0)
+        dur = self._cut_duration(path)
+        note = ""
+        if dur >= 600:
+            note = "（長いファイルなので時間がかかります）"
+        self.cut_sep_cancelled = False
+        self.cut_sep_path = path
+        self.cut_sep_started = time.time()
+        self._cut_sep_info = {"pct": 0, "text": "分離の準備中…",
+                              "dur": dur}
+        self._cut_sep_refresh_ui()
+        self._cut_set_status(
+            f"声と伴奏に分けています…{note}"
+            "（他のファイルの編集はそのままできます）")
+        self._cut_sep_tick()
+        threading.Thread(target=self._cut_sep_work, args=(path,),
+                         daemon=True).start()
+
+    def _cut_sep_tick(self):
+        # 分離中の経過表示。エンジンの進捗は 20% の次が 85% まで
+        # 飛ばない (分離本体の間ずっと 20%) ため、その間は
+        # ファイル長から予想進捗・残り時間を補間して出す。
+        # 実測 (2026-12-13): 10.7分のファイルで分離本体が約10.7分
+        # = ほぼ実時間。予想は「長さ+30秒」を全体とする。
+        if not getattr(self, "cut_sep_proc", None) and \
+                not getattr(self, "cut_sep_path", None):
+            return
+        info = getattr(self, "_cut_sep_info", {}) or {}
+        elapsed = int(time.time() - self.cut_sep_started)
+        pct = info.get("pct", 0)
+        text = info.get("text", "分離中…")
+        if self.cut_sep_path:
+            dur = float(info.get("dur") or 0)
+            if pct <= 20 and dur > 0:
+                expected = dur + 30.0
+                frac = min(1.0, elapsed / expected)
+                est = int(20 + 64 * frac)
+                remain = int(expected - elapsed)
+                if remain > 0:
+                    rm = (f"残り約{remain // 60}分{remain % 60}秒"
+                          if remain >= 60 else f"残り約{remain}秒")
+                    self._cut_set_status(
+                        f"分離中 約{est}%（予想・{rm}、"
+                        f"{elapsed}秒経過）: {text}")
+                else:
+                    self._cut_set_status(
+                        f"分離中 約{est}%（予想より長くかかって"
+                        f"います、{elapsed}秒経過）: {text}")
+            else:
+                self._cut_set_status(
+                    f"分離中 {pct}%（{elapsed}秒経過）: {text}")
+        try:
+            self._cut_sep_after = self.after(2000,
+                                             self._cut_sep_tick)
+        except Exception:
+            self._cut_sep_after = None
+
+    def _cut_sep_orphans(self):
+        """別の (前のアプリ等の) 分離エンジンが残っていたら PID 一覧。
+        アプリを閉じても分離子プロセスが残ると、次に始めた分離と
+        GPU を取り合って両方遅くなる (2026-12-13 実例)。"""
+        if os.name != "nt":
+            return []
+        try:
+            ps = ("Get-CimInstance Win32_Process | Where-Object { "
+                  "$_.Name -eq 'python.exe' -and "
+                  "$_.CommandLine -like '*engine.py*--mode separate*' "
+                  "} | ForEach-Object { $_.ProcessId }")
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True, text=True, timeout=15,
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0))
+            own = getattr(self, "cut_sep_proc", None)
+            own_pid = own.pid if own else -1
+            return [int(x) for x in r.stdout.split()
+                    if x.strip().isdigit()
+                    and int(x) != own_pid]
+        except Exception:
+            return []
+
+    def _cut_sep_kill_tree(self, pid):
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0),
+                capture_output=True, timeout=15)
+        except Exception:
+            pass
+
+    def _cut_sep_cancel(self):
+        proc = getattr(self, "cut_sep_proc", None)
+        if not proc:
+            return
+        self.cut_sep_cancelled = True
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0),
+                capture_output=True, timeout=15)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._cut_set_status("分離をやめています…")
+
+    def _cut_sep_work(self, path):
+        cache_dir = self._cut_sep_dir(path)
+        staging = None
+        err = None
+        try:
+            if not cache_dir:
+                raise RuntimeError("ファイルが見つかりません")
+            parent = os.path.dirname(cache_dir)
+            os.makedirs(parent, exist_ok=True)
+            staging = os.path.join(
+                parent, ".tmp_%d_%d" % (os.getpid(),
+                                        int(time.time() * 1000)))
+            eng_out = os.path.join(staging, "engine_out")
+            os.makedirs(eng_out)
+            cmd = [VENV_PY, ENGINE, "--input", path,
+                   "--mode", "separate", "--format", "wav",
+                   "--outdir", eng_out,
+                   "--shifts", SEP_SHIFTS_FIXED,
+                   "--sep-engine", SEP_ENGINE_FIXED,
+                   "--sep-roformer-model", ROFORMER_MODEL_DEFAULT,
+                   "--stems", "2"] + self._settings_args()
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace",
+                env=self._sub_env(),
+                creationflags=getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0))
+            self.cut_sep_proc = proc
+            done_paths = []
+            last_err = ""
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if line.startswith("STATUS "):
+                    self._cut_sep_info["text"] = line[7:]
+                elif line.startswith("PROGRESS "):
+                    try:
+                        self._cut_sep_info["pct"] = int(
+                            float(line[9:]))
+                    except Exception:
+                        pass
+                elif line.startswith("DONE "):
+                    done_paths.append(line[5:].strip())
+                elif line.startswith("ERROR "):
+                    last_err = line[6:]
+            proc.wait()
+            self.cut_sep_proc = None
+            if self.cut_sep_cancelled:
+                raise RuntimeError("__cancelled__")
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    last_err or "分離エンジンが失敗しました")
+            vocal_src = next(
+                (p for p in done_paths
+                 if "_ボーカル" in os.path.basename(p)), None)
+            accomp_src = next(
+                (p for p in done_paths
+                 if "_伴奏" in os.path.basename(p)), None)
+            if not (vocal_src and accomp_src
+                    and os.path.isfile(vocal_src)
+                    and os.path.isfile(accomp_src)):
+                raise RuntimeError("分離結果が見つかりませんでした")
+            # 長さを元ファイルにそろえる (映像とずれないように)
+            src_dur = self._cut_probe_duration(path)
+            ff = self._ffmpeg_gui()
+            finals = {}
+            for track, src_p in (("vocal", vocal_src),
+                                 ("accomp", accomp_src)):
+                dst = os.path.join(staging, track + ".wav")
+                stem_dur = self._cut_probe_duration(src_p)
+                if ff and src_dur > 0 and \
+                        abs(stem_dur - src_dur) > 0.05:
+                    r = subprocess.run(
+                        [ff, "-y", "-v", "error", "-i", src_p,
+                         "-af",
+                         f"apad,atrim=0:{src_dur:.3f},"
+                         "asetpts=PTS-STARTPTS",
+                         "-ac", "2", "-ar", "44100", dst],
+                        capture_output=True,
+                        creationflags=getattr(
+                            subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=600)
+                    if r.returncode != 0 or not os.path.exists(dst):
+                        shutil.copyfile(src_p, dst)
+                else:
+                    shutil.copyfile(src_p, dst)
+                finals[track] = dst
+            st = os.stat(path)
+            meta = {"source": os.path.abspath(path),
+                    "size": st.st_size, "mtime": int(st.st_mtime),
+                    "duration": src_dur,
+                    "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "model": ROFORMER_MODEL_DEFAULT}
+            with open(os.path.join(staging, "meta.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=1)
+            shutil.rmtree(eng_out, ignore_errors=True)
+            # 完成してから差し替える (失敗しても旧キャッシュは残る)
+            old = None
+            if os.path.isdir(cache_dir):
+                old = cache_dir + ".old_%d" % int(time.time() * 1000)
+                os.rename(cache_dir, old)
+            try:
+                os.rename(staging, cache_dir)
+                staging = None
+            except Exception:
+                if old and os.path.isdir(old) and \
+                        not os.path.isdir(cache_dir):
+                    os.rename(old, cache_dir)
+                raise
+            if old:
+                shutil.rmtree(old, ignore_errors=True)
+            self.cut_sep[path] = {
+                "vocal": os.path.join(cache_dir, "vocal.wav"),
+                "accomp": os.path.join(cache_dir, "accomp.wav"),
+                "dir": cache_dir}
+            # トラック波形の解析キャッシュは作り直す
+            for track in ("vocal", "accomp"):
+                self.cut_cache.pop(self.cut_sep[path][track], None)
+        except Exception as e:
+            err = str(e)
+        finally:
+            self.cut_sep_proc = None
+            if staging and os.path.isdir(staging):
+                shutil.rmtree(staging, ignore_errors=True)
+        elapsed = int(time.time() - self.cut_sep_started)
+        try:
+            self.after(0, lambda: self._cut_sep_done(path, err,
+                                                      elapsed))
+        except Exception:
+            pass
+
+    def _cut_sep_done(self, path, err, elapsed):
+        after_id = getattr(self, "_cut_sep_after", None)
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except Exception:
+                pass
+            self._cut_sep_after = None
+        self.cut_sep_path = None
+        self.cut_sep_cancelled = False
+        self._cut_sep_refresh_ui()
+        self._cut_files_refresh()
+        name = os.path.basename(path)
+        if err == "__cancelled__":
+            self._cut_set_status("分離をやめました")
+            return
+        if err:
+            self._cut_set_status(f"分離できませんでした: {name}")
+            if getattr(self, "cut_win", None) is not None:
+                self._mod_msg_dialog(
+                    "カット編集",
+                    f"分離できませんでした。\n{name}\n{err}")
+            return
+        if self._cut_cur_path() == path:
+            self._cut_sep_refresh_ui()
+            self._cut_set_status(
+                f"分離できました（{elapsed}秒）: {name}\n"
+                "波形の上の「ボーカル / 伴奏」ボタンで"
+                "トラックを切り替えてね")
+        else:
+            self._cut_set_status(
+                f"分離できました（{elapsed}秒）: {name}")
+
+    # ----- カット編集: キーボード -----
+    def _cut_key_guard(self):
+        # 入力欄やボタンにフォーカスがあるときは通常動作を優先
+        try:
+            w = self.cut_win.focus_get()
+            cls = w.winfo_class() if w is not None else ""
+        except Exception:
+            cls = ""
+        return cls in ("Entry", "TEntry", "Text", "TCombobox")
+
+    def _cut_key_undo(self, _event=None):
+        if self._cut_key_guard():
+            return None
+        self._cut_undo()
+        return "break"
+
+    def _cut_key_space(self, _event=None):
+        if self._cut_key_guard():
+            return None
+        try:
+            w = self.cut_win.focus_get()
+            if w is not None and w.winfo_class() in (
+                    "Button", "TButton"):
+                return None
+        except Exception:
+            pass
+        if self._now_playing or getattr(self, "cut_play", None):
+            self._cut_stop_playback()
+        else:
+            self._cut_play_selection()
+        return "break"
+
+    def _cut_key_enter(self, _event=None):
+        if self._cut_key_guard():
+            return None
+        try:
+            w = self.cut_win.focus_get()
+            if w is not None and w.winfo_class() in (
+                    "Button", "TButton"):
+                return None
+        except Exception:
+            pass
+        self._cut_add_selection()
+        return "break"
+
+    def _cut_key_delete(self, _event=None):
+        if self._cut_key_guard():
+            return None
+        self._cut_list_delete()
+        return "break"
+
     def _rec_set_source(self, src):
         self.rec_source = src
         self.settings["rec_source"] = src
@@ -6406,6 +9985,11 @@ class App(_Base):
             pass
 
     def _set_mode(self, key):
+        if key == "cut":
+            # カット編集は横長の別ウィンドウ (2026-12-13 Suzu 指示)。
+            # メイン側のモードは変えず、前の画面のまま開く。
+            self._open_cut_editor()
+            return
         if key == "settings":
             # 設定はモードではなくビュー (保存しない・RTも止めない)
             self.mode = "settings"
@@ -7444,6 +11028,12 @@ class App(_Base):
                              args=(path, loop), daemon=True).start()
 
     def _play_wav(self, path, loop=False):
+        # 別の音が鳴り始めたらカット編集の赤ラインは消す
+        # (カット編集自身の再生は直後に _cut_play_begin で再開)
+        try:
+            self._cut_play_clear()
+        except Exception:
+            pass
         try:
             winsound.PlaySound(None, winsound.SND_PURGE)
             flags = (winsound.SND_FILENAME | winsound.SND_ASYNC |
@@ -7453,8 +11043,9 @@ class App(_Base):
             winsound.PlaySound(path, flags)
             self._now_playing = path
             self._set_play_btn(True)
+            return True
         except Exception:
-            pass
+            return False
 
     def _transcode_and_play(self, path, loop):
         ff = self._ffmpeg_gui()
@@ -7483,6 +11074,12 @@ class App(_Base):
             pass
 
     def _stop_sound(self):
+        try:
+            self._cut_play_token = \
+                getattr(self, "_cut_play_token", 0) + 1
+            self._cut_play_clear()
+        except Exception:
+            pass
         try:
             winsound.PlaySound(None, winsound.SND_PURGE)
         except Exception:
@@ -7541,6 +11138,10 @@ class App(_Base):
             busy.append("分離・歌わせる・学習の処理")
         if getattr(self, "rec_proc", None):
             busy.append("録音")
+        if getattr(self, "cut_exporting", False):
+            busy.append("カット編集の書き出し")
+        if getattr(self, "cut_sep_proc", None):
+            busy.append("カット編集の分離")
         if busy and not getattr(self, "_close_ok", False):
             self._confirm_close("と".join(busy))
             return
@@ -7550,6 +11151,11 @@ class App(_Base):
                 self.rt_proc.terminate()
             except Exception:
                 pass
+        _sep = getattr(self, "cut_sep_proc", None)
+        if _sep is not None:
+            # 分離子プロセスを残すと次回起動時の分離と GPU を
+            # 取り合うため、アプリ終了時に必ず止める
+            self._cut_sep_kill_tree(_sep.pid)
         self._stop_sound()
         self.destroy()
 
@@ -8060,7 +11666,7 @@ class App(_Base):
         return base
 
     def _enqueue_current(self):
-        if self.mode in ("realtime", "record", "settings"):
+        if self.mode in ("realtime", "record", "settings", "cut"):
             self._mod_msg_dialog(
                 "VOXFORGE",
                 "キューに入れられるのは音声分離・歌わせる・学習だけです")
@@ -8142,6 +11748,11 @@ class App(_Base):
 
     def _launch(self, cmd, kind):
         if self.proc:
+            return False
+        if getattr(self, "cut_sep_proc", None):
+            self._mod_msg_dialog(
+                "VOXFORGE",
+                "カット編集で分離中です。終わるまで待ってね")
             return False
         if getattr(self, "setup_running", False):
             self._mod_msg_dialog(
@@ -8817,6 +12428,12 @@ class App(_Base):
                 dlg.attributes("-topmost", True)
 
                 def _restore(e=None):
+                    # <Destroy> は子ウィジェットの破棄でも
+                    # バインド先に届くので、ダイアログ本体の
+                    # ときだけ戻す (2026-12-13: カット編集を
+                    # 開いているのにメニューが手前に戻る不具合)
+                    if e is not None and e.widget is not dlg:
+                        return
                     try:
                         if getattr(self, "always_on_top", False):
                             self.attributes("-topmost", True)
