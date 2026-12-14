@@ -9,6 +9,7 @@ GUI からサブプロセスとして呼ばれ、標準出力に進捗を流す�
   ERROR <text>      エラー
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -282,6 +283,53 @@ def preclean_vocals(vocals, workdir, fingerprint=""):
     if src_db is not None and got_db is not None \
             and got_db < src_db - 25:
         status("ボーカルを整えた結果が小さすぎるため、そのまま変換します")
+        return vocals
+    if fingerprint:
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write(want)
+        except Exception:
+            pass
+    return got
+
+
+def clean_separated_vocal(vocals, workdir, fingerprint="",
+                          echo=0, backing=0):
+    """分離オプション試作 (2026-12-14): 分離済みボーカルへ
+    合いの手消し (カラオケモデル2段目) とエコー消し
+    (デリバーブ 弱=less_aggressive / 強=anvuew) を掛ける。
+    結果は workdir\vocalclean_<echo>_<backing> にキャッシュ。
+    部品不足・失敗・極端に小さい結果では元のボーカルを返す。"""
+    cdir = os.path.join(workdir, f"vocalclean_{echo}_{backing}")
+    cleaned = os.path.join(cdir, "cleaned.wav")
+    marker = os.path.join(cdir, "source.txt")
+    want = f"{fingerprint}:vocalclean:{echo}:{backing}"
+    if fingerprint and os.path.exists(cleaned) \
+            and os.path.exists(marker):
+        try:
+            if open(marker, encoding="utf-8").read().strip() == want:
+                status("整え済みのボーカルを使います")
+                return cleaned
+        except Exception:
+            pass
+    cli = ["--input", vocals, "--outdir", cdir,
+           "--order", "backing,dereverb"]
+    if backing:
+        cli.append("--backing")
+    if echo:
+        cli.append("--dereverb")
+        if int(echo) == 1:
+            cli.append("--light")
+    status("ボーカルを整えています…（少し時間がかかります）")
+    got = _run_clean_engine(cli, cdir)
+    if not got:
+        status("整える部品が使えないため、元のボーカルのまま出します")
+        return vocals
+    src_db = _wav_rms_db(vocals)
+    got_db = _wav_rms_db(got)
+    if src_db is not None and got_db is not None \
+            and got_db < src_db - 25:
+        status("整えた結果が小さすぎるため、元のボーカルのまま出します")
         return vocals
     if fingerprint:
         try:
@@ -1374,7 +1422,36 @@ def do_tts_rvc(args):
 # 埋め込みは contentvec 固定 (jp 実験の japanese-hubert は使わない)。
 RVC_APPLIO_DIR = os.path.join(os.path.dirname(BASE), "rvc", "Applio")
 RVC_DATASET_DIR = os.path.join(os.path.dirname(BASE), "rvc", "dataset_app")
-TRAIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+# モデル名は日本語・記号・空白も使える (GUI _train_cmd と同じ検証)。
+# ただし Applio の logs / dataset / work など内部処理のパスには
+# 英数字の内部IDを使う (日本語パスで Applio 側が壊れるのを避ける)。
+# 保存先 rvc_models\<表示名> と model.json の display は表示名のまま。
+# app.py の train_internal_id と必ず同じ規則にすること。
+TRAIN_NAME_ASCII_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+
+
+def valid_train_name(name):
+    """GUI (_train_cmd) と同じモデル名検証。"""
+    if not name or len(name) > 40:
+        return False
+    if re.search(r'[/:*?"<>|]', name) or "\\" in name:
+        return False
+    if name[-1] in ". ":
+        return False
+    head = name.split(".")[0].upper()
+    if head in ("CON", "PRN", "AUX", "NUL"):
+        return False
+    if re.match(r"^(COM|LPT)[1-9]$", head):
+        return False
+    return True
+
+
+def train_internal_id(name):
+    """内部処理用ID。英数字名はそのまま (既存モデル互換)、
+    それ以外は表示名のハッシュから安定した英数字IDを作る。"""
+    if TRAIN_NAME_ASCII_RE.match(name):
+        return name
+    return "m_" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:12]
 
 
 def _clean_dataset_audio(src_wav, dst_wav):
@@ -1510,9 +1587,14 @@ def do_train_rvc(args):
     学習条件は SHAKA_clean で検証済みのレシピ固定
     (40k / HiFi-GAN / batch 6 / rmvpe / contentvec)。"""
     name = (args.train_name or "").strip()
-    if not TRAIN_NAME_RE.match(name):
+    if not valid_train_name(name):
         raise RuntimeError(
-            "モデル名は英数字と _ - で、40文字までにしてください")
+            "モデルの名前は40文字までにしてください。"
+            "ファイル名に使えない文字 ( \\ / : * ? \" < > | ) "
+            "は使えません")
+    # 内部処理 (Applio logs / dataset / work) は英数字ID、
+    # 保存先フォルダと表示は name (日本語可) のまま。
+    iid = train_internal_id(name)
     gender = args.train_gender \
         if args.train_gender in ("female", "male") else "female"
     try:
@@ -1527,15 +1609,15 @@ def do_train_rvc(args):
             "学習の実行環境が見つかりません（この PC では学習できません）")
     if not args.input or not os.path.exists(args.input):
         raise RuntimeError("学習素材のファイルが見つかりません")
-    logs_dir = os.path.join(RVC_APPLIO_DIR, "logs", name)
+    logs_dir = os.path.join(RVC_APPLIO_DIR, "logs", iid)
     out_model_dir = os.path.join(RVC_MODELS_DIR, name)
-    dataset_dir = os.path.join(RVC_DATASET_DIR, name)
+    dataset_dir = os.path.join(RVC_DATASET_DIR, iid)
     exists = os.path.isdir(logs_dir) or os.path.isdir(out_model_dir)
     if exists and not args.train_overwrite:
         raise RuntimeError(
             f"「{name}」という名前のモデルがもうあります。"
             "別の名前を付けてください")
-    workdir = os.path.join(BASE, "work", "train_" + name)
+    workdir = os.path.join(BASE, "work", "train_" + iid)
     os.makedirs(workdir, exist_ok=True)
     if exists:
         status("同じ名前の古いモデルを消してから学習します…")
@@ -1554,7 +1636,7 @@ def do_train_rvc(args):
     if os.path.isdir(dataset_dir):
         shutil.rmtree(dataset_dir, ignore_errors=True)
     os.makedirs(dataset_dir, exist_ok=True)
-    cleaned = os.path.join(dataset_dir, f"{name}_src.wav")
+    cleaned = os.path.join(dataset_dir, f"{iid}_src.wav")
     kept_sec = _clean_dataset_audio(raw_wav, cleaned)
     if kept_sec is None:
         raise RuntimeError(
@@ -1572,7 +1654,7 @@ def do_train_rvc(args):
         pass
     # 2) 前処理 (Applio が素材を学習用に切り分ける)
     _run_applio_stage(
-        py, ["core.py", "preprocess", "--model-name", name,
+        py, ["core.py", "preprocess", "--model-name", iid,
              "--dataset-path", dataset_dir, "--sample-rate", "40000",
              "--cpu-cores", "4"],
         log_path, "素材を学習用に切り分けています…", 5, 10)
@@ -1586,7 +1668,7 @@ def do_train_rvc(args):
             "学習に失敗しました: 素材の切り分け結果がありませんでした")
     # 3) 特徴抽出 (F0 と埋め込み)
     _run_applio_stage(
-        py, ["core.py", "extract", "--model-name", name,
+        py, ["core.py", "extract", "--model-name", iid,
              "--f0-method", "rmvpe", "--gpu", "0",
              "--sample-rate", "40000",
              "--embedder-model", "contentvec"],
@@ -1604,7 +1686,7 @@ def do_train_rvc(args):
             "（config.json / filelist.txt が作られませんでした）: " + tail)
     # 4) 学習本体
     _run_applio_stage(
-        py, ["core.py", "train", "--model-name", name,
+        py, ["core.py", "train", "--model-name", iid,
              "--save-every-epoch", "10", "--total-epoch", str(epochs),
              "--sample-rate", "40000", "--batch-size", "6",
              "--gpu", "0", "--save-every-weights"],
@@ -1616,7 +1698,7 @@ def do_train_rvc(args):
     files = os.listdir(logs_dir) if os.path.isdir(logs_dir) else []
     pths = []
     for f in files:
-        m = re.match(re.escape(name) + r"_(\d+)e_(\d+)s\.pth$", f)
+        m = re.match(re.escape(iid) + r"_(\d+)e_(\d+)s\.pth$", f)
         if m:
             pths.append((int(m.group(1)), os.path.join(logs_dir, f)))
     idxs = sorted(f for f in files if f.lower().endswith(".index"))
@@ -1742,7 +1824,7 @@ def do_vc_compare(wav, workdir, outdir, stem_name, fmt, args):
 
 
 def do_separate(wav, workdir, outdir, stem_name, fmt, shifts=1,
-                fingerprint="", stems=2):
+                fingerprint="", stems=2, sep_echo=0, sep_backing=0):
     status("声と音楽を分けています…（数分かかることがあります）")
     progress(20)
     results = []
@@ -1755,6 +1837,19 @@ def do_separate(wav, workdir, outdir, stem_name, fmt, shifts=1,
     else:
         vocals, accomp = separate_stems(wav, workdir, shifts, fingerprint)
         pairs = ((vocals, "ボーカル"), (accomp, "伴奏"))
+        if int(sep_echo) or int(sep_backing):
+            progress(70)
+            cleaned = clean_separated_vocal(
+                vocals, workdir, fingerprint,
+                echo=int(sep_echo), backing=int(sep_backing))
+            if cleaned != vocals:
+                _tag = ("エコー・合いの手なし"
+                        if int(sep_echo) and int(sep_backing)
+                        else "エコーなし" if int(sep_echo)
+                        else "合いの手なし")
+                pairs = ((vocals, "ボーカル"),
+                         (cleaned, f"ボーカル_{_tag}"),
+                         (accomp, "伴奏"))
     progress(85)
     pairs = [(src, label) for src, label in pairs
              if os.path.exists(src)]
@@ -1871,6 +1966,10 @@ def main():
     ap.add_argument("--vc-preclean", type=int, default=0)
     ap.add_argument("--accomp-key-mode", default="auto",
                     choices=["keep", "auto"])
+    ap.add_argument("--sep-echo", type=int, default=0,
+                    choices=[0, 1, 2])
+    ap.add_argument("--sep-backing", type=int, default=0,
+                    choices=[0, 1])
     ap.add_argument("--midi")
     ap.add_argument("--out")
     ap.add_argument("--maxsec", type=int, default=0)
@@ -1956,7 +2055,9 @@ def main():
             do_clean_material(wav, workdir, args.outdir, stem_name)
         elif args.mode == "separate":
             do_separate(wav, workdir, args.outdir, stem_name, args.format,
-                        args.shifts, fingerprint, stems=args.stems)
+                        args.shifts, fingerprint, stems=args.stems,
+                        sep_echo=args.sep_echo,
+                        sep_backing=args.sep_backing)
         elif args.mode == "zunda":
             if args.zunda_engine == "score":
                 do_zunda(wav, workdir, args.outdir, stem_name, args.format,
