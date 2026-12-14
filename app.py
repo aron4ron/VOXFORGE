@@ -12,6 +12,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import subprocess
@@ -55,7 +56,7 @@ OUTDIR = os.path.join(BASE, "output")
 SETTINGS_PATH = os.path.join(BASE, "otohen_settings.json")
 
 # --- バージョンと更新チェック (GitHub Releases) ---
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 UPDATE_CHECK_URL = ("https://api.github.com/repos/aron4ron/"
                     "VOXFORGE/releases/latest")
 
@@ -278,11 +279,12 @@ def _mix(hexcolor, target, ratio):
 # 土台の声が合う方になる)。
 MODES = [
     ("separate", "声と音楽を分ける", "歌声と伴奏に切り離す"),
-    ("zunda", "声を変えて歌わせる", "好きな声で歌わせる"),
+    ("zunda", "声を変換", "好きな声に変換する"),
     ("train", "声のモデルを学習する", "録音から声のモデルを作る"),
     ("realtime", "リアルタイム変換", "マイクの声をその場で変換"),
     ("record", "録音", "入力した音声をそのまま保存"),
-    ("cut", "カット編集", "使いたい部分だけ繋げる"),
+    ("cut", "カット編集（ベータ）", "使いたい部分だけ繋げる"),
+    ("pitch", "メロディ抽出（テスト）", "主旋律を音符にして演奏"),
 ]
 # ウィンドウの高さ。文字 1.0倍固定で
 # 実測した必要高さ: 分離 723 / 歌わせる RVC 863 / 歌わせる Seed-VC 914
@@ -327,6 +329,76 @@ def _cut_fmt_time(sec):
     if h:
         return f"{h}:{m:02d}:{s:02d}.{t}"
     return f"{m}:{s:02d}.{t}"
+
+
+# --- 音程ずらし編集 (2026-12-14 Suzu 依頼) の純粋ロジック ---
+def _pitch_spans(segments, duration):
+    """区間リスト [{start,end,shift}] を、全体を覆う
+    [(start,end,shift), ...] に解決する。重なった部分は
+    後から追加した区間が優先。shift=0 は元のまま。"""
+    dur = max(0.0, float(duration))
+    if dur <= 0:
+        return []
+    cuts = {0.0, dur}
+    segs = []
+    for seg in segments or []:
+        s = max(0.0, min(dur, float(seg["start"])))
+        e = max(0.0, min(dur, float(seg["end"])))
+        if e - s < 0.01:
+            continue
+        segs.append((s, e, float(seg["shift"])))
+        cuts.add(s)
+        cuts.add(e)
+    points = sorted(cuts)
+    spans = []
+    for a, b in zip(points, points[1:]):
+        if b - a < 0.005:
+            continue
+        mid = (a + b) / 2
+        shift = 0.0
+        for s, e, sh in segs:
+            if s <= mid < e:
+                shift = sh
+        if spans and abs(spans[-1][2] - shift) < 1e-9:
+            spans[-1] = (spans[-1][0], b, shift)
+        else:
+            spans.append((a, b, shift))
+    return spans
+
+
+def _pitch_filter_script(spans):
+    """ffmpeg filter_complex スクリプト文字列を作る。
+    区間ごとに atrim → rubberband 移調 → 境目フェード → concat。"""
+    spans = [(float(a), float(b), float(sh))
+             for a, b, sh in spans if b - a > 0.005]
+    if not spans:
+        raise ValueError("区間がありません")
+    n = len(spans)
+    parts = []
+    if n == 1:
+        parts.append("[0:a]asplit=1[s0]")
+    else:
+        parts.append("[0:a]asplit=%d%s" % (
+            n, "".join(f"[s{i}]" for i in range(n))))
+    fade = 0.03
+    for i, (a, b, sh) in enumerate(spans):
+        chain = [f"[s{i}]atrim=start={a:.3f}:end={b:.3f}",
+                 "asetpts=PTS-STARTPTS",
+                 "aresample=44100"]
+        if abs(sh) > 0.01:
+            factor = 2.0 ** (sh / 12.0)
+            chain.append(f"rubberband=pitch={factor:.6f}")
+        length = b - a
+        if i > 0 and length > fade * 2:
+            chain.append(f"afade=t=in:st=0:d={fade}")
+        if i < n - 1 and length > fade * 2:
+            chain.append(
+                f"afade=t=out:st={length - fade:.3f}:d={fade}")
+        parts.append(",".join(chain) + f"[a{i}]")
+    parts.append(
+        "".join(f"[a{i}]" for i in range(n))
+        + f"concat=n={n}:v=0:a=1[out]")
+    return ";\n".join(parts)
 
 
 def _cut_fmt_total(sec):
@@ -767,6 +839,15 @@ RVC_MODELS_DIR = os.path.join(BASE, "rvc_models")
 RVC_VENV_PY = os.path.join(BASE, "venv", "Scripts", "python.exe")
 
 
+def train_internal_id(name):
+    """学習の内部処理用ID。engine.py の train_internal_id と同じ規則。
+    英数字名はそのまま、それ以外 (日本語・記号等) はハッシュID。
+    Applio logs フォルダの上書き確認に使う。"""
+    if re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$", name):
+        return name
+    return "m_" + hashlib.sha1(name.encode("utf-8")).hexdigest()[:12]
+
+
 def scan_rvc_models():
     """rvc_models フォルダ内の学習モデル一覧 [{"name","display"}] を返す。
     .pth のあるサブフォルダだけをモデルとみなす。フォルダが無い・
@@ -855,6 +936,14 @@ SETUP_GROUPS = [
 
 # --- 更新内容 (更新後のポップアップと設定ビューで表示) ---
 CHANGELOG = [
+    ("2.9.0", [
+        "「メロディ抽出（テスト）」を追加しました。曲の主旋律を音符にして、ピアノやオルゴールで演奏できます。音符の追加・削除や一音だけずらす編集もできます",
+        "「カット編集」はベータ版として公開します。クリックした位置から再生できる赤バーと、区間リストの順番再生・リピートを追加しました",
+        "音声分離に「エコー消し」「合いの手消し」の試作オプションを追加しました",
+        "動画ファイルを入力したとき、変換後の音声を元の映像に付け直した動画も出力できるようになりました（音声のみ／動画のみ／両方を選べます）",
+        "「歌わせる」を「声を変換」に改名しました",
+        "学習モデルの名前に日本語を使えるようになりました",
+    ]),
     ("2.8.0", [
         "「カット編集」を追加しました。左メニューから横長の編集ウィンドウが開き、波形を見ながら使いたい部分だけを選んで繋げられます",
         "無音の自動カット、複数ファイルの取り込み、区間の並べ替え・元に戻す、繋げた結果の試聴に対応しました",
@@ -1312,7 +1401,7 @@ class App(_Base):
         self.settings["large"] = False
         self.mode = self.settings.get("mode", "zunda")
         if self.mode not in [m[0] for m in MODES] \
-                or self.mode == "cut":
+                or self.mode in ("cut", "pitch"):
             # 廃止したモード (ピアノ化など) が保存されていたら
             # 歌わせるモードに落とす (落とさないためのガード)。
             # カット編集は別ウィンドウなのでモードとしては持たない。
@@ -1335,6 +1424,14 @@ class App(_Base):
         if self.accomp_key_mode not in ("keep", "auto"):
             self.accomp_key_mode = "auto"
         self.settings["accomp_key_mode"] = self.accomp_key_mode
+        # 分離オプション試作 (2026-12-14): エコー消し 0/弱1/強2、
+        # 合いの手消し 0/1。音声分離のボーカルにだけ効く。
+        self.sep_echo = int(self.settings.get("sep_echo", 0) or 0)
+        if self.sep_echo not in (0, 1, 2):
+            self.sep_echo = 0
+        self.settings["sep_echo"] = self.sep_echo
+        self.sep_backing = 1 if self.settings.get("sep_backing") else 0
+        self.settings["sep_backing"] = self.sep_backing
         self.vc_source = self.settings.get("vc_source", "song")
         if self.vc_source not in ("song", "own"):
             self.vc_source = "song"
@@ -1481,6 +1578,57 @@ class App(_Base):
             self.settings.get("cut_normalize", False))
         self.cut_mono = bool(self.settings.get("cut_mono", False))
         self.cut_win = None        # カット編集ウィンドウ
+        # 区間リスト試聴の方式 (2026-12-14 Suzu 依頼)
+        self.cut_play_mode = str(
+            self.settings.get("cut_play_mode", "seq"))
+        if self.cut_play_mode not in ("seq", "joined", "repeat"):
+            self.cut_play_mode = "seq"
+        self.cut_seq = None        # 順番再生の状態
+        self._cut_playing_idx = None  # 再生中の区間 index
+        # 音程ずらし編集 (2026-12-14 Suzu 依頼)
+        self.pitch_win = None
+        self.pitch_path = None
+        self.pitch_ent = None
+        self.pitch_sel = [0.0, 0.0]
+        self.pitch_cursor = 0.0
+        self.pitch_segments = []   # [{start, end, shift}, ...]
+        self.pitch_shift = 2.0
+        self.pitch_format = str(
+            self.settings.get("pitch_format", "wav"))
+        if self.pitch_format not in ("wav", "mp3", "flac"):
+            self.pitch_format = "wav"
+        self.pitch_play = None
+        self.pitch_edit_mode = "segment"
+        self.video_out_mode = str(
+            self.settings.get("video_out_mode", "both"))
+        if self.video_out_mode not in ("audio", "video",
+                                       "both"):
+            self.video_out_mode = "both"
+        self.pitch_engine = str(
+            self.settings.get("pitch_engine", "piano"))
+        if self.pitch_engine not in ("piano", "basic"):
+            self.pitch_engine = "piano"
+        self.pitch_style = str(
+            self.settings.get("pitch_style", "song"))
+        if self.pitch_style not in ("song", "plain"):
+            self.pitch_style = "song"
+        self.pitch_timbre = str(
+            self.settings.get("pitch_timbre", "piano"))
+        if self.pitch_timbre not in ("piano", "musicbox"):
+            self.pitch_timbre = "piano"
+        self.pitch_notes = []      # [{start,end,midi,offset}]
+        self.pitch_note_sel = -1
+        self.pitch_roll_view = [0.0, 0.0]
+        self._pitch_roll_drag = None
+        self.pitch_undo = []
+        self.pitch_play_t = None
+        self.pitch_rt_proc = None
+        self.pitch_rnd = str(
+            self.settings.get("pitch_rnd", "normal"))
+        if self.pitch_rnd not in ("weak", "normal", "strong"):
+            self.pitch_rnd = "normal"
+        self._pitch_after = None
+        self._pitch_drag_x = None
         self.cut_undo = []         # 区間リストの履歴 (最大30)
         self.cut_view = [0.0, 0.0]  # 波形の表示範囲 (0,0=全体)
         self.cut_play = None       # 再生中情報 {spans,total,t0,seek}
@@ -1930,10 +2078,11 @@ class App(_Base):
             for idx, (key, name, desc) in enumerate(MODES, start=1):
                 b = ctk.CTkButton(
                     side, text={"separate": "音声分離",
-                                "zunda": "歌わせる",
+                                "zunda": "声を変換",
                                 "train": "声モデル学習",
                                 "realtime": "リアルタイム変換",
-                                "cut": "カット編集"}.get(
+                                "cut": "カット編集（ベータ）",
+                                "pitch": "メロディ抽出（テスト）"}.get(
                                     key, name),
                     height=30, corner_radius=0,
                     fg_color=PANEL, text_color=TEXT, anchor="w",
@@ -2212,7 +2361,7 @@ class App(_Base):
                                           border_color=BORDER, border_width=2,
                                           corner_radius=24)
         self.vc_title_label = self._label(
-            self.vc_note_panel, "ずんだもんに歌わせる", 15, "bold")
+            self.vc_note_panel, "ずんだもんの声に変換", 15, "bold")
         self.vc_title_label.pack(anchor="w", padx=14, pady=(10, 2))
         self.vc_desc_label = self._label(
             self.vc_note_panel,
@@ -2280,7 +2429,7 @@ class App(_Base):
             command=self._import_model_pack)
         self.pack_import_btn.pack(side="left", padx=(8, 0))
         self.fonts.append((self.pack_import_btn, 11, "bold"))
-        self.ref_title_label = self._label(self.vc_note_panel, "歌わせる声",
+        self.ref_title_label = self._label(self.vc_note_panel, "変換する声",
                                            13, "bold")
         self.ref_title_label.pack(anchor="w", padx=14, pady=(2, 2))
         refrow = ctk.CTkFrame(self.vc_note_panel, fg_color=PANEL2)
@@ -2586,12 +2735,12 @@ class App(_Base):
                 anchor="w", padx=14, pady=(0, 6))
             nrow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
             nrow.pack(fill="x", padx=14, pady=2)
-            self._label(nrow, "モデルの名前（英数字）", 13, "bold").pack(
+            self._label(nrow, "モデルの名前（日本語OK）", 13, "bold").pack(
                 anchor="w", pady=(0, 3))
             self.train_name_entry = ctk.CTkEntry(
                 nrow, height=38, corner_radius=16, fg_color=ENTRY_BG,
                 border_color=BTN_BORDER, border_width=2,
-                placeholder_text="例: myvoice1")
+                placeholder_text="例: テスト声 / myvoice1")
             self.train_name_entry.pack(fill="x")
             self.fonts.append((self.train_name_entry, 14, "normal"))
             grow = ctk.CTkFrame(self.train_panel, fg_color=PANEL2)
@@ -2949,9 +3098,13 @@ class App(_Base):
 
     def _mod_drag_move(self, e):
         try:
-            self.geometry(
-                f"+{e.x_root - self._drag_dx}"
-                f"+{e.y_root - self._drag_dy}")
+            x = e.x_root - self._drag_dx
+            y = e.y_root - self._drag_dy
+            sw = self.winfo_screenwidth()
+            sh = self.winfo_screenheight()
+            x = max(0, min(sw - self.winfo_width(), x))
+            y = max(0, min(sh - 60, y))
+            self.geometry(f"+{x}+{y}")
         except Exception:
             pass
 
@@ -3163,6 +3316,24 @@ class App(_Base):
         self.fmt_note = self._label(P, "", 10, "normal", SUB,
                                     wraplength=420)
         self.fmt_note.pack(anchor="w", padx=10, pady=(0, 2))
+        # 動画入力の出力選択 (入力が動画の時だけ表示)
+        self.video_out_box = ctk.CTkFrame(P, fg_color=PANEL)
+        _vb = self.video_out_box
+        ctk.CTkFrame(_vb, fg_color=BORDER, height=1).pack(
+            fill="x", padx=8, pady=2)
+        _vf = ctk.CTkFrame(_vb, fg_color=PANEL)
+        _vf.pack(fill="x", padx=10, pady=2)
+        self._label(_vf, "動画入力の出力", 12, "bold").pack(
+            side="left")
+        _vr = ctk.CTkFrame(_vf, fg_color=PANEL)
+        _vr.pack(side="right")
+        self.video_out_buttons = chips(
+            _vr, (("audio", "音声のみ"), ("video", "動画のみ"),
+                  ("both", "両方")),
+            self._set_video_out_mode, w=64)
+        self._set_video_out_mode(self.video_out_mode)
+        _vb.pack(fill="x", padx=2)
+        self._update_video_out_visibility()
         hair()
         r = row("伴奏の原キー")
         self.accomp_key_buttons = chips(
@@ -3172,6 +3343,31 @@ class App(_Base):
             P,
             "歌わせる時、維持は伴奏を移調しません。"
             "オートは声に合わせて伴奏も調整します",
+            10, "normal", SUB, wraplength=420).pack(
+                anchor="w", padx=10, pady=(0, 4))
+        # 分離オプション試作 (2026-12-14): 音声分離モードでだけ表示
+        self.sep_clean_box = ctk.CTkFrame(P, fg_color=PANEL)
+        _box = self.sep_clean_box
+        ctk.CTkFrame(_box, fg_color=BORDER, height=1).pack(
+            fill="x", padx=8, pady=2)
+        for _lab, _items, _cmd, _attr in (
+                ("エコー消し（試作）",
+                 ((0, "なし"), (1, "弱め"), (2, "強め")),
+                 self._set_sep_echo, "sep_echo_buttons"),
+                ("合いの手消し（試作）",
+                 ((0, "なし"), (1, "あり")),
+                 self._set_sep_backing, "sep_backing_buttons")):
+            _f = ctk.CTkFrame(_box, fg_color=PANEL)
+            _f.pack(fill="x", padx=10, pady=2)
+            self._label(_f, _lab, 12, "bold").pack(side="left")
+            _r = ctk.CTkFrame(_f, fg_color=PANEL)
+            _r.pack(side="right")
+            setattr(self, _attr, chips(_r, _items, _cmd, w=58))
+        self._label(
+            _box,
+            "音声分離のボーカルに効きます。整えたボーカルも"
+            "別ファイルで出るので聴き比べできます"
+            "（その分、処理時間は増えます）",
             10, "normal", SUB, wraplength=420).pack(
                 anchor="w", padx=10, pady=(0, 4))
         # 変換元の選択 (現行コードでは常に非表示だが、参照に備えて
@@ -3208,11 +3404,11 @@ class App(_Base):
             11, "normal", SUB, wraplength=420).pack(
             anchor="w", padx=10, pady=(0, 4))
         hair()
-        r = row("モデルの名前（英数字）")
+        r = row("モデルの名前（日本語OK）")
         self.train_name_entry = ctk.CTkEntry(
             r, height=24, width=180, corner_radius=0,
             fg_color=ENTRY_BG, border_color=BTN_BORDER,
-            border_width=1, placeholder_text="例: myvoice1")
+            border_width=1, placeholder_text="例: テスト声 / myvoice1")
         self.train_name_entry.pack(side="right")
         self.fonts.append((self.train_name_entry, 12, "normal"))
         hair()
@@ -6191,6 +6387,1760 @@ class App(_Base):
     # 学習に使いたい部分だけ切り取って繋げる横長の別ウィンドウ。
     # メイン画面のモードは切り替えず、メニューから開く。
 
+    # ---------- 音程ずらし編集 (2026-12-14 Suzu 依頼) ----------
+    # 曲の一部だけ音程をずらして「ん？違う曲か〜」な曲を作る
+    # 別ウィンドウ。波形で範囲を選び、半音単位 (0.5刻み) で
+    # ずらす区間を積んでいく。重なった区間は後から追加した方が
+    # 優先。書き出しは ffmpeg rubberband で区間ごとに移調し、
+    # 境目は短いフェードでつなぐ。
+    def _open_pitch_editor(self):
+        win = getattr(self, "pitch_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    self._pitch_raise()
+                    win.focus_force()
+                    return
+            except Exception:
+                pass
+            self.pitch_win = None
+        if not self.pitch_path and self.input_path \
+                and os.path.isfile(self.input_path):
+            self.pitch_path = self.input_path
+        dlg = ctk.CTkToplevel(self)
+        self.pitch_win = dlg
+        dlg.title("VOXFORGE メロディ抽出")
+        dlg.configure(fg_color=BG)
+        dlg.geometry("1000x640")
+        dlg.minsize(760, 520)
+        self._mod_dialog_shell(dlg, "メロディ抽出")
+        close_btn = ctk.CTkButton(
+            dlg, text="✕", width=30, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER, border_width=1,
+            command=self._pitch_close)
+        close_btn.place(relx=1.0, x=-8, y=4, anchor="ne")
+        self.fonts.append((close_btn, 11, "bold"))
+        self._pitch_maximized = False
+        self._pitch_prev_geom = None
+        self.pitch_max_btn = ctk.CTkButton(
+            dlg, text="⤢", width=30, height=22, corner_radius=0,
+            fg_color=BTN_BG, border_color=BTN_BORDER,
+            border_width=1, command=self._pitch_toggle_maximize)
+        self.pitch_max_btn.place(relx=1.0, x=-44, y=4, anchor="ne")
+        self.fonts.append((self.pitch_max_btn, 11, "bold"))
+        dlg.protocol("WM_DELETE_WINDOW", self._pitch_close)
+        self._build_pitch_editor(dlg)
+        grip = self._label(dlg, "⤡", 14, "bold", SUB)
+        grip.place(relx=1.0, rely=1.0, x=-4, y=-2, anchor="se")
+        grip._no_drag = True
+        _rs = {}
+
+        def _rs_start(e):
+            _rs["x"] = e.x_root
+            _rs["y"] = e.y_root
+            _rs["w"] = dlg.winfo_width()
+            _rs["h"] = dlg.winfo_height()
+
+        def _rs_move(e):
+            if "w" not in _rs:
+                return
+            nw = max(760, _rs["w"] + e.x_root - _rs["x"])
+            nh = max(520, _rs["h"] + e.y_root - _rs["y"])
+            dlg.geometry(f"{nw}x{nh}")
+        grip.bind("<ButtonPress-1>", _rs_start)
+        grip.bind("<B1-Motion>", _rs_move)
+        dlg.bind("<ButtonPress-1>",
+                 lambda e: self._pitch_raise(), add="+")
+        dlg.bind("<FocusIn>", lambda e: self._pitch_raise(),
+                 add="+")
+        dlg.bind("<space>", self._pitch_key_space)
+        dlg.bind("<Delete>", self._pitch_key_delete)
+        if _DND:
+            for w in (dlg, self.pitch_wave, self.pitch_list):
+                try:
+                    w.drop_target_register(DND_FILES)
+                    w.dnd_bind("<<Drop>>", self._pitch_on_drop)
+                except Exception:
+                    pass
+        self._pitch_segments_refresh()
+        if self.pitch_path:
+            self._pitch_load(self.pitch_path)
+
+    def _pitch_raise(self):
+        win = getattr(self, "pitch_win", None)
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+            if getattr(self, "always_on_top", False):
+                self.attributes("-topmost", False)
+                win.attributes("-topmost", True)
+            win.lift()
+        except Exception:
+            pass
+
+    def _pitch_toggle_maximize(self):
+        win = getattr(self, "pitch_win", None)
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+            if getattr(self, "_pitch_maximized", False):
+                prev = self._pitch_prev_geom
+                self._pitch_maximized = False
+                self._pitch_prev_geom = None
+                if prev:
+                    win.geometry(prev)
+                self.pitch_max_btn.configure(text="⤢")
+            else:
+                self._pitch_prev_geom = win.geometry()
+                x, y = 0, 0
+                w = win.winfo_screenwidth()
+                h = win.winfo_screenheight()
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+                    rect = wintypes.RECT()
+                    if ctypes.windll.user32.SystemParametersInfoW(
+                            0x0030, 0, ctypes.byref(rect), 0):
+                        x, y = rect.left, rect.top
+                        w = rect.right - rect.left
+                        h = rect.bottom - rect.top
+                except Exception:
+                    pass
+                win.geometry(f"{w}x{h}+{x}+{y}")
+                self._pitch_maximized = True
+                self.pitch_max_btn.configure(text="⧉")
+            self._pitch_raise()
+        except Exception:
+            pass
+
+    def _pitch_close(self):
+        self._pitch_stop()
+        win = getattr(self, "pitch_win", None)
+        self.pitch_win = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _build_pitch_editor(self, dlg):
+        body = ctk.CTkFrame(dlg, fg_color=BG)
+        body.pack(fill="both", expand=True, padx=12, pady=(34, 12))
+        top = ctk.CTkFrame(body, fg_color=BG)
+        top.pack(fill="x")
+        self._cut_btn(top, "ファイルを選ぶ", 130,
+                      self._pitch_pick_file).pack(side="left")
+        self.pitch_file_label = self._label(
+            top, "ファイルを選んでね（ドロップでもOK）", 12,
+            "bold")
+        self.pitch_file_label.pack(side="left", padx=(10, 0))
+        self.pitch_status = self._label(top, "", 11, "normal",
+                                        SUB)
+        self.pitch_status.pack(side="right")
+        self.pitch_wave = tk.Canvas(
+            body, height=230, bg=PANEL, highlightthickness=1,
+            highlightbackground=BORDER)
+        self.pitch_wave.pack(fill="x", pady=(10, 4))
+        self.pitch_wave.bind("<Configure>",
+                             lambda e: self._pitch_draw())
+        self.pitch_wave.bind("<ButtonPress-1>",
+                             self._pitch_wave_press)
+        self.pitch_wave.bind("<B1-Motion>",
+                             self._pitch_wave_drag)
+        self.pitch_wave.bind("<ButtonRelease-1>",
+                             self._pitch_wave_release)
+        self.pitch_time_label = self._label(body, "", 11,
+                                            "normal", SUB)
+        self.pitch_time_label.pack(anchor="w")
+        mrow = ctk.CTkFrame(body, fg_color=BG)
+        self.pitch_mode_row = mrow
+        mrow.pack(fill="x", pady=(8, 0))
+        self._label(mrow, "編集の仕方", 11, "bold").pack(
+            side="left")
+        self.pitch_mode_buttons = {}
+        for _v, _t in (("segment", "区間ずらし"),
+                       ("note", "音符編集")):
+            _b = self._cut_btn(
+                mrow, _t, 110,
+                lambda vv=_v: self._pitch_set_edit_mode(vv))
+            _b.pack(side="left", padx=(8, 0))
+            self.pitch_mode_buttons[_v] = _b
+        self.pitch_seg_panel = ctk.CTkFrame(body, fg_color=BG)
+        self.pitch_seg_panel.pack(fill="both", expand=True)
+        # おまかせランダム (2026-12-14 Suzu 依頼)
+        rnd = ctk.CTkFrame(self.pitch_seg_panel, fg_color=PANEL,
+                           corner_radius=0,
+                           border_color=BORDER, border_width=1)
+        rnd.pack(fill="x", pady=(8, 0))
+        rr = ctk.CTkFrame(rnd, fg_color=PANEL)
+        rr.pack(fill="x", padx=10, pady=8)
+        self._cut_btn(rr, "🎲 おまかせでランダムにずらす", 230,
+                      self._pitch_randomize,
+                      accent=True).pack(side="left")
+        self._label(rr, "強さ", 11, "bold").pack(
+            side="left", padx=(14, 2))
+        self.pitch_rnd_buttons = {}
+        for _v, _t in (("weak", "弱め"), ("normal", "標準"),
+                       ("strong", "強め")):
+            _b = self._cut_btn(
+                rr, _t, 58,
+                lambda vv=_v: self._pitch_set_rnd(vv))
+            _b.pack(side="left", padx=2)
+            self.pitch_rnd_buttons[_v] = _b
+        self._label(
+            rr, "押すたびに振り直します。気に入らなければ"
+                "もう1回押してね",
+            10, "normal", SUB).pack(side="left", padx=(12, 0))
+        self._pitch_set_rnd(self.pitch_rnd)
+        # 音程コントロール
+        crow = ctk.CTkFrame(self.pitch_seg_panel, fg_color=PANEL,
+                            corner_radius=0,
+                            border_color=BORDER, border_width=1)
+        crow.pack(fill="x", pady=(8, 0))
+        r1 = ctk.CTkFrame(crow, fg_color=PANEL)
+        r1.pack(fill="x", padx=10, pady=(8, 2))
+        self._label(r1, "ずらす音程", 12, "bold").pack(side="left")
+        self.pitch_shift_label = self._label(
+            r1, "+2.0 半音", 14, "bold", ACCENT)
+        self.pitch_shift_label.pack(side="left", padx=(10, 0))
+        self._cut_btn(r1, "−1", 44,
+                      lambda: self._pitch_shift_add(-1.0)).pack(
+                          side="left", padx=(12, 2))
+        self._cut_btn(r1, "+1", 44,
+                      lambda: self._pitch_shift_add(1.0)).pack(
+                          side="left", padx=2)
+        for v in (-4.0, -2.0, 2.0, 4.0, 7.0, 12.0):
+            self._cut_btn(
+                r1, f"{v:+.0f}", 44,
+                lambda vv=v: self._pitch_shift_set(vv)).pack(
+                    side="left", padx=2)
+        self.pitch_slider = ctk.CTkSlider(
+            crow, from_=-12, to=12, number_of_steps=48,
+            command=self._pitch_slider_moved)
+        self.pitch_slider.set(self.pitch_shift)
+        self.pitch_slider.pack(fill="x", padx=10, pady=(2, 2))
+        r2 = ctk.CTkFrame(crow, fg_color=PANEL)
+        r2.pack(fill="x", padx=10, pady=(2, 8))
+        self._cut_btn(r2, "この範囲に適用", 150,
+                      self._pitch_add_segment,
+                      accent=True).pack(side="left")
+        self._cut_btn(r2, "選択を試聴", 110,
+                      self._pitch_preview_sel).pack(
+                          side="left", padx=(8, 0))
+        self._cut_btn(r2, "全体を試聴", 110,
+                      self._pitch_preview_all).pack(
+                          side="left", padx=(8, 0))
+        self._cut_btn(r2, "⏹ 停止", 80,
+                      self._pitch_stop).pack(side="left",
+                                             padx=(8, 0))
+        self._label(
+            r2, "波形をドラッグで範囲選択。区間が重なったら"
+                "後から追加した方が優先されます",
+            10, "normal", SUB).pack(side="left", padx=(12, 0))
+        # 区間リスト
+        lrow = ctk.CTkFrame(self.pitch_seg_panel, fg_color=BG)
+        lrow.pack(fill="both", expand=True, pady=(10, 0))
+        left = ctk.CTkFrame(lrow, fg_color=BG)
+        left.pack(side="left", fill="both", expand=True)
+        self._label(left, "音程をずらす区間（クリックで試聴）",
+                    12, "bold").pack(anchor="w")
+        self.pitch_list = tk.Listbox(
+            left, height=6, bg=PANEL, fg=TEXT,
+            selectbackground=SEL_BG, selectforeground=TEXT,
+            highlightthickness=1, highlightbackground=BORDER,
+            font=("Yu Gothic UI", 11), activestyle="none")
+        self.pitch_list.pack(fill="both", expand=True,
+                             pady=(4, 0))
+        self.pitch_list.bind("<ButtonRelease-1>",
+                             self._pitch_list_click)
+        btns = ctk.CTkFrame(lrow, fg_color=BG)
+        btns.pack(side="left", fill="y", padx=(10, 0), pady=(22, 0))
+        self._cut_btn(btns, "区間を削除", 110,
+                      self._pitch_del_segment).pack(anchor="w")
+        self._cut_btn(btns, "全部消す", 110,
+                      self._pitch_clear_segments).pack(
+                          anchor="w", pady=(6, 0))
+        # 音符編集パネル (2026-12-14 Suzu 依頼)
+        self.pitch_note_panel = ctk.CTkFrame(body, fg_color=BG)
+        _np = self.pitch_note_panel
+        _nr = ctk.CTkFrame(_np, fg_color=BG)
+        _nr.pack(fill="x", pady=(8, 0))
+        self._cut_btn(_nr, "主旋律を抽出", 130,
+                      self._pitch_detect_notes,
+                      accent=True).pack(side="left")
+        self.pitch_engine_buttons = {}
+        for _v, _t in (("piano", "ピアノ専用"),
+                       ("basic", "汎用")):
+            _b = self._cut_btn(
+                _nr, _t, 92,
+                lambda vv=_v: self._pitch_set_engine(vv))
+            _b.pack(side="left", padx=(8, 0))
+            self.pitch_engine_buttons[_v] = _b
+        self._pitch_set_engine(self.pitch_engine)
+        self._cut_btn(_nr, "🎲 メロディをランダムに", 200,
+                      self._pitch_notes_random).pack(
+                          side="left", padx=(8, 0))
+        self._label(_nr, "強さは上のランダム設定と共通", 10,
+                    "normal", SUB).pack(side="left", padx=(8, 0))
+        self._cut_btn(_nr, "全体表示", 84,
+                      lambda: self._pitch_roll_zoom(99)).pack(
+                          side="right")
+        self._cut_btn(_nr, "−", 40,
+                      lambda: self._pitch_roll_zoom(1.6)).pack(
+                          side="right", padx=(6, 0))
+        self._cut_btn(_nr, "＋", 40,
+                      lambda: self._pitch_roll_zoom(0.6)).pack(
+                          side="right", padx=(6, 0))
+        self.pitch_roll = tk.Canvas(
+            _np, height=185, bg=PANEL, highlightthickness=1,
+            highlightbackground=BORDER)
+        self.pitch_roll.pack(fill="both", expand=True,
+                             pady=(8, 4))
+        self.pitch_roll.bind("<Configure>",
+                             lambda e: self._pitch_roll_draw())
+        self.pitch_roll.bind("<ButtonPress-1>",
+                             self._pitch_roll_press)
+        self.pitch_roll.bind("<B1-Motion>",
+                             self._pitch_roll_drag)
+        self.pitch_roll.bind("<ButtonRelease-1>",
+                             self._pitch_roll_release)
+        self.pitch_roll.bind(
+            "<Double-Button-1>",
+            lambda e: self._pitch_note_add_at(e.x, e.y))
+        self.pitch_roll.bind(
+            "<Button-3>",
+            lambda e: self._pitch_note_delete(
+                self._pitch_roll_note_at(e.x, e.y)[0]))
+        self.pitch_roll.bind("<MouseWheel>",
+                             self._pitch_roll_wheel)
+        self.pitch_minimap = tk.Canvas(
+            _np, height=30, bg=PANEL, highlightthickness=1,
+            highlightbackground=BORDER)
+        self.pitch_minimap.pack(fill="x", pady=(0, 4))
+        self.pitch_minimap.bind("<ButtonPress-1>",
+                                self._pitch_minimap_click)
+        self.pitch_minimap.bind("<B1-Motion>",
+                                self._pitch_minimap_click)
+        self.pitch_minimap.bind(
+            "<Configure>", lambda e: self._pitch_minimap_draw())
+        dlg.bind("<KeyPress>", self._pitch_key)
+        dlg.bind("<Control-z>",
+                 lambda e: self._pitch_notes_undo())
+        _nr2 = ctk.CTkFrame(_np, fg_color=BG)
+        _nr2.pack(fill="x")
+        self.pitch_note_label = self._label(_nr2, "", 11,
+                                            "bold", ACCENT)
+        self.pitch_note_label.pack(side="left")
+        self._cut_btn(_nr2, "−1 半音", 84,
+                      lambda: self._pitch_note_shift(-1)).pack(
+                          side="left", padx=(14, 0))
+        self._cut_btn(_nr2, "+1 半音", 84,
+                      lambda: self._pitch_note_shift(1)).pack(
+                          side="left", padx=(6, 0))
+        self._cut_btn(_nr2, "元に戻す", 84,
+                      lambda: self._pitch_note_shift(0)).pack(
+                          side="left", padx=(6, 0))
+        self._cut_btn(_nr2, "副音を消す", 100,
+                      self._pitch_main_only).pack(
+                          side="left", padx=(6, 0))
+        self._cut_btn(_nr2, "全体を試聴", 110,
+                      self._pitch_preview_all).pack(
+                          side="left", padx=(14, 0))
+        self._cut_btn(_nr2, "⏹ 停止", 80,
+                      self._pitch_stop).pack(side="left",
+                                             padx=(6, 0))
+        _nr3 = ctk.CTkFrame(_np, fg_color=BG)
+        _nr3.pack(fill="x", pady=(6, 0))
+        self._label(_nr3, "楽譜として演奏", 11, "bold").pack(
+            side="left")
+        self.pitch_timbre_buttons = {}
+        for _v, _t in (("piano", "ピアノ"),
+                       ("musicbox", "オルゴール")):
+            _b = self._cut_btn(
+                _nr3, _t, 96,
+                lambda vv=_v: self._pitch_set_timbre(vv))
+            _b.pack(side="left", padx=(8, 0))
+            self.pitch_timbre_buttons[_v] = _b
+        self.pitch_style_buttons = {}
+        for _v, _t in (("song", "曲っぽく"),
+                       ("plain", "そのまま")):
+            _b = self._cut_btn(
+                _nr3, _t, 84,
+                lambda vv=_v: self._pitch_set_style(vv))
+            _b.pack(side="left", padx=(8, 0))
+            self.pitch_style_buttons[_v] = _b
+        self._cut_btn(_nr3, "▶ 演奏", 84,
+                      self._pitch_melody_play,
+                      accent=True).pack(side="left", padx=(12, 0))
+        self._cut_btn(_nr3, "🎲 一音だけずらす", 160,
+                      self._pitch_one_note_random).pack(
+                          side="left", padx=(8, 0))
+        self._cut_btn(_nr3, "演奏を書き出す", 130,
+                      self._pitch_melody_export).pack(
+                          side="left", padx=(8, 0))
+        self._cut_btn(_nr3, "MIDI書き出し", 120,
+                      self._pitch_melody_midi).pack(
+                          side="left", padx=(8, 0))
+        self._pitch_set_timbre(self.pitch_timbre)
+        self._pitch_set_style(self.pitch_style)
+        self._label(
+            _np, "主音=明るい色 / 副音=暗い色。クリック選択、"
+                 "上下ドラッグで音程変更（音が出ます）、"
+                 "ダブルクリックで追加、右クリック/Deleteで削除、"
+                 "ホイールで拡大縮小、Spaceで演奏/停止、"
+                 "↑↓で半音、←→で音符移動、Ctrl+Zで戻す",
+            10, "normal", SUB).pack(anchor="w", pady=(4, 0))
+        # 書き出し
+        erow = ctk.CTkFrame(body, fg_color=BG)
+        self.pitch_export_row = erow
+        erow.pack(fill="x", pady=(10, 0))
+        self._label(erow, "保存形式", 12, "bold").pack(side="left")
+        self.pitch_fmt_buttons = {}
+        for v, t in (("wav", "WAV"), ("mp3", "MP3"),
+                     ("flac", "FLAC")):
+            b = self._cut_btn(
+                erow, t, 58,
+                lambda vv=v: self._pitch_set_fmt(vv))
+            b.pack(side="left", padx=(6, 0))
+            self.pitch_fmt_buttons[v] = b
+        self.pitch_name_entry = ctk.CTkEntry(
+            erow, height=26, width=280, corner_radius=0,
+            fg_color=ENTRY_BG, border_color=BTN_BORDER,
+            border_width=1)
+        self.pitch_name_entry.pack(side="left", padx=(14, 0))
+        self.fonts.append((self.pitch_name_entry, 12, "normal"))
+        self._cut_btn(erow, "書き出す", 130, self._pitch_export,
+                      accent=True).pack(side="right")
+        self._pitch_set_fmt(self.pitch_format)
+        self._pitch_shift_set(self.pitch_shift)
+        # 音程ずらしは廃止 (2026-12-14 Suzu 指示):
+        # 区間ずらしUIを隠して音符編集だけ表示する
+        self.pitch_mode_row.pack_forget()
+        self.pitch_seg_panel.pack_forget()
+        self.pitch_export_row.pack_forget()
+        self._pitch_set_edit_mode("note")
+        self.pitch_export_row.pack_forget()
+
+    # ----- 音程ずらし: ファイルと波形 -----
+    def _pitch_set_status(self, text):
+        try:
+            self.pitch_status.configure(text=text)
+        except Exception:
+            pass
+
+    def _pitch_pick_file(self):
+        paths = filedialog.askopenfilenames(
+            parent=getattr(self, "pitch_win", self),
+            filetypes=AUDIO_EXTS)
+        if paths:
+            self._pitch_load(paths[0])
+
+    def _pitch_on_drop(self, event):
+        try:
+            paths = self.tk.splitlist(event.data)
+        except Exception:
+            paths = []
+        for p in paths:
+            if os.path.isfile(p):
+                self._pitch_load(p)
+                break
+        return "break"
+
+    def _pitch_load(self, path):
+        self._pitch_stop()
+        self.pitch_path = path
+        self.pitch_ent = None
+        self.pitch_sel = [0.0, 0.0]
+        self.pitch_cursor = 0.0
+        self.pitch_segments = []
+        self.pitch_notes = []
+        self.pitch_note_sel = -1
+        self.pitch_roll_view = [0.0, 0.0]
+        try:
+            self.pitch_file_label.configure(
+                text=os.path.basename(path))
+            stem = os.path.splitext(os.path.basename(path))[0]
+            self.pitch_name_entry.delete(0, "end")
+            self.pitch_name_entry.insert(0, stem + "_音程ずらし")
+        except Exception:
+            pass
+        self._pitch_segments_refresh()
+        self._pitch_draw()
+        self._pitch_set_status("読み込み中…")
+
+        def work():
+            try:
+                ent = self._cut_decode(path)
+                err = None
+            except Exception as e:
+                ent, err = None, str(e)
+
+            def done():
+                if self.pitch_path != path:
+                    return
+                if ent is not None:
+                    self.pitch_ent = ent
+                    self.pitch_sel = [0.0, ent["duration"]]
+                    self._pitch_set_status(
+                        f"長さ {_cut_fmt_time(ent['duration'])}")
+                else:
+                    self._pitch_set_status(
+                        f"読み込めませんでした（{err}）")
+                self._pitch_draw()
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pitch_dur(self):
+        ent = getattr(self, "pitch_ent", None)
+        return ent["duration"] if ent else 0.0
+
+    def _pitch_x_to_sec(self, x):
+        w = max(1, self.pitch_wave.winfo_width())
+        return max(0.0, min(self._pitch_dur(),
+                            x / w * self._pitch_dur()))
+
+    def _pitch_draw(self):
+        cv = getattr(self, "pitch_wave", None)
+        if cv is None:
+            return
+        try:
+            w = cv.winfo_width()
+            h = cv.winfo_height()
+        except Exception:
+            return
+        if w < 10 or h < 10:
+            return
+        cv.delete("all")
+        dur = self._pitch_dur()
+        ent = getattr(self, "pitch_ent", None)
+        if not dur or ent is None:
+            cv.create_text(w // 2, h // 2,
+                           text="ファイルを選んでね",
+                           fill=SUB, font=("Yu Gothic UI", 13))
+            return
+        mid = h / 2
+        # ずらす区間を先に塗る (上向き=暖色 / 下向き=寒色)
+        for seg in self.pitch_segments:
+            x0 = seg["start"] / dur * w
+            x1 = seg["end"] / dur * w
+            col = "#4A2E14" if seg["shift"] > 0 else "#14304A"
+            cv.create_rectangle(x0, 0, x1, h, fill=col, outline="")
+            cv.create_text(
+                (x0 + x1) / 2, 14,
+                text=f"{seg['shift']:+.1f}".rstrip("0").rstrip("."),
+                fill="#FFB35C" if seg["shift"] > 0 else "#6CC4FF",
+                font=("Yu Gothic UI", 11, "bold"))
+        # 選択範囲
+        s0, s1 = self.pitch_sel
+        if s1 > s0:
+            cv.create_rectangle(s0 / dur * w, 0, s1 / dur * w, h,
+                                outline=ACCENT, width=2)
+        peaks = ent["peaks"]
+        n = len(peaks)
+        step = max(1, n // max(1, w))
+        for x in range(w):
+            i0 = x * n // w
+            pk = max(peaks[i0:i0 + step], default=0.0)
+            y = pk * (mid - 4)
+            cv.create_line(x, mid - y, x, mid + y, fill="#9FB4C8")
+        cv.create_line(0, mid, w, mid, fill=BORDER)
+        # カーソル / 再生バー
+        pos = None
+        if getattr(self, "pitch_play", None):
+            pos = self.pitch_play["offset"] + \
+                (time.monotonic() - self.pitch_play["t0"])
+            if pos > dur:
+                pos = dur
+        elif self.pitch_cursor > 0:
+            pos = self.pitch_cursor
+        if pos is not None:
+            x = pos / dur * w
+            cv.create_line(x, 0, x, h, fill="#FF3B30", width=2)
+            cv.create_polygon(x - 5, 0, x + 5, 0, x, 8,
+                              fill="#FF3B30", outline="")
+        try:
+            self.pitch_time_label.configure(
+                text=f"選択 {_cut_fmt_time(s0)} 〜 "
+                     f"{_cut_fmt_time(s1)}"
+                     f"（{_cut_fmt_time(max(0.0, s1 - s0))}）"
+                     f"　全体 {_cut_fmt_time(dur)}")
+        except Exception:
+            pass
+
+    def _pitch_wave_press(self, e):
+        if not self._pitch_dur():
+            return
+        self._pitch_drag_x = e.x
+        self.pitch_cursor = self._pitch_x_to_sec(e.x)
+        self.pitch_sel = [self.pitch_cursor, self.pitch_cursor]
+        self._pitch_draw()
+
+    def _pitch_wave_drag(self, e):
+        if not self._pitch_dur() or \
+                getattr(self, "_pitch_drag_x", None) is None:
+            return
+        a = self._pitch_x_to_sec(self._pitch_drag_x)
+        b = self._pitch_x_to_sec(e.x)
+        self.pitch_sel = [min(a, b), max(a, b)]
+        self.pitch_cursor = self.pitch_sel[0]
+        self._pitch_draw()
+
+    def _pitch_wave_release(self, e):
+        self._pitch_drag_x = None
+        s0, s1 = self.pitch_sel
+        if s1 - s0 < 0.05:
+            # クリックだけならカーソル位置に置く
+            self.pitch_sel = [self.pitch_cursor,
+                              self.pitch_cursor]
+        self._pitch_draw()
+
+    # ----- 音程ずらし: 区間と音程 -----
+    def _pitch_shift_set(self, v):
+        v = max(-12.0, min(12.0, round(float(v) * 2) / 2))
+        self.pitch_shift = v
+        try:
+            self.pitch_shift_label.configure(
+                text=f"{v:+.1f} 半音")
+            if abs(self.pitch_slider.get() - v) > 0.01:
+                self.pitch_slider.set(v)
+        except Exception:
+            pass
+
+    def _pitch_shift_add(self, d):
+        self._pitch_shift_set(self.pitch_shift + d)
+
+    def _pitch_slider_moved(self, v):
+        self._pitch_shift_set(float(v))
+
+    def _pitch_set_rnd(self, v):
+        self.pitch_rnd = v if v in (
+            "weak", "normal", "strong") else "normal"
+        self.settings["pitch_rnd"] = self.pitch_rnd
+        save_settings(self.settings)
+        for rv, b in getattr(self, "pitch_rnd_buttons",
+                             {}).items():
+            try:
+                self._chip(b, rv == self.pitch_rnd)
+            except Exception:
+                pass
+
+    def _pitch_randomize(self):
+        """曲を数秒ごとの区間に割って、ランダムに一部だけ
+        音程をずらす区間を自動で作る (押すたび振り直し)。
+        区切れ目は近くの静かな場所に寄せて自然にする。"""
+        dur = self._pitch_dur()
+        if not self.pitch_path or dur < 4:
+            self._pitch_set_status("先にファイルを選んでね")
+            return
+        conf = {
+            # ずらす割合, 区間長(秒), ずらす半音の候補(重み付き)
+            "weak": (0.25, (4.0, 8.0),
+                     [1, -1, 2, -2, 1, -1]),
+            "normal": (0.45, (3.0, 7.0),
+                       [1, -1, 2, -2, 3, -3, 4, -4, 2, -2]),
+            "strong": (0.70, (2.5, 6.0),
+                       [2, -2, 3, -3, 4, -4, 5, -5, 7, -7,
+                        3, -3]),
+        }[self.pitch_rnd]
+        ratio, (lo_len, hi_len), choices = conf
+        ent = getattr(self, "pitch_ent", None)
+        frame_db = ent.get("frame_db") if ent else None
+
+        def snap(t):
+            # ±0.5秒で一番静かな所へ区切れ目を寄せる
+            if not frame_db:
+                return t
+            c = int(t / 0.02)
+            best, best_db = t, None
+            for i in range(max(0, c - 25),
+                           min(len(frame_db), c + 25)):
+                if best_db is None or frame_db[i] < best_db:
+                    best_db = frame_db[i]
+                    best = i * 0.02
+            return best
+
+        segs = []
+        t = 0.0
+        prev_shift = 0
+        while t < dur - 1.0:
+            length = random.uniform(lo_len, hi_len)
+            end = min(dur, t + length)
+            if end < dur:
+                end = max(t + 1.5, min(dur - 0.5, snap(end)))
+            if random.random() < ratio:
+                shift = random.choice(choices)
+                if shift == prev_shift:
+                    shift = -shift
+                segs.append({"start": round(t, 3),
+                             "end": round(end, 3),
+                             "shift": float(shift)})
+                prev_shift = shift
+            else:
+                prev_shift = 0
+            t = end
+        self.pitch_segments = segs
+        self._pitch_segments_refresh()
+        self._pitch_draw()
+        self._pitch_set_status(
+            f"ランダムに{len(segs)}区間ずらしました。"
+            "「全体を試聴」で聴いてみてね")
+
+    # ----- 音程ずらし: 音符編集 (2026-12-14 Suzu 依頼) -----
+    def _pitch_set_edit_mode(self, mode):
+        self.pitch_edit_mode = mode if mode in (
+            "segment", "note") else "segment"
+        for v, b in getattr(self, "pitch_mode_buttons",
+                            {}).items():
+            try:
+                self._chip(b, v == self.pitch_edit_mode)
+            except Exception:
+                pass
+        seg = getattr(self, "pitch_seg_panel", None)
+        note = getattr(self, "pitch_note_panel", None)
+        if seg is None or note is None:
+            return
+        erow = getattr(self, "pitch_export_row", None)
+        before = erow if erow is not None and \
+            erow.winfo_ismapped() else None
+        if self.pitch_edit_mode == "note":
+            seg.pack_forget()
+            if before is not None:
+                note.pack(fill="both", expand=True, pady=(8, 0),
+                          before=before)
+            else:
+                note.pack(fill="both", expand=True, pady=(8, 0))
+            self._pitch_roll_draw()
+        else:
+            note.pack_forget()
+            if before is not None:
+                seg.pack(fill="both", expand=True, before=before)
+            else:
+                seg.pack(fill="both", expand=True)
+
+    def _pitch_detect_notes(self):
+        if not self.pitch_path:
+            self._pitch_set_status("先にファイルを選んでね")
+            return
+        ff = self._ffmpeg_gui()
+        if not ff:
+            self._pitch_set_status("ffmpegが見つかりません")
+            return
+        self._pitch_set_status(
+            "主旋律を抽出しています…"
+            "きれいに取れます）")
+        src = self.pitch_path
+
+        def work():
+            notes, err = [], None
+            try:
+                workdir = os.path.join(BASE, "work", "_pitch")
+                os.makedirs(workdir, exist_ok=True)
+                wav = os.path.join(workdir, "note_in.wav")
+                r = subprocess.run(
+                    [ff, "-y", "-v", "error", "-i", src,
+                     "-vn", "-ac", "1", "-ar", "22050", wav],
+                    capture_output=True,
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=600)
+                if r.returncode != 0:
+                    raise RuntimeError("音声を読み取れませんでした")
+                script = os.path.join(BASE, "pitch_notes.py")
+                r = subprocess.run(
+                    [VENV_PY, script, wav, self.pitch_engine],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                    creationflags=getattr(
+                        subprocess, "CREATE_NO_WINDOW", 0),
+                    timeout=900)
+                import json as _json
+                data = _json.loads(
+                    (r.stdout or "").strip().splitlines()[-1])
+                notes = data.get("notes") or []
+                err = data.get("error")
+            except Exception as e:
+                err = str(e)
+
+            def done():
+                if self.pitch_path != src:
+                    return
+                if err and not notes:
+                    self._pitch_set_status(
+                        f"音符を検出できませんでした（{err}）")
+                    return
+                self.pitch_notes = [
+                    {"start": float(n["start"]),
+                     "end": float(n["end"]),
+                     "midi": int(n["midi"]), "offset": 0,
+                     "main": bool(n.get("main", True))}
+                    for n in notes]
+                self.pitch_undo = []
+                self.pitch_note_sel = -1
+                self.pitch_roll_view = [0.0, self._pitch_dur()]
+                self._pitch_notes_sync()
+                self._pitch_roll_draw()
+                self._pitch_set_status(
+                    f"主旋律を{len(self.pitch_notes)}個の音符に"
+                    "抽出しました。"
+                    "音符を上下にドラッグすると音程が変わります")
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pitch_notes_sync(self):
+        """音符のずらし量を区間リストへ反映する
+        (試聴・書き出しは区間ベースの既存処理を使う)。"""
+        self.pitch_segments = [
+            {"start": n["start"], "end": n["end"],
+             "shift": float(n["offset"])}
+            for n in self.pitch_notes
+            if n["offset"] and n.get("main", True)]
+        self._pitch_segments_refresh()
+        self._pitch_draw()
+
+    def _pitch_roll_range(self):
+        notes = getattr(self, "pitch_notes", [])
+        if not notes:
+            return 55, 79
+        lo = min(n["midi"] + min(0, n["offset"]) for n in notes)
+        hi = max(n["midi"] + max(0, n["offset"]) for n in notes)
+        return lo - 3, hi + 3
+
+    def _pitch_roll_draw(self):
+        cv = getattr(self, "pitch_roll", None)
+        if cv is None:
+            return
+        try:
+            w, h = cv.winfo_width(), cv.winfo_height()
+        except Exception:
+            return
+        if w < 10 or h < 10:
+            return
+        cv.delete("all")
+        dur = self._pitch_dur()
+        notes = getattr(self, "pitch_notes", [])
+        if not dur or not notes:
+            cv.create_text(
+                w // 2, h // 2,
+                text="「主旋律を抽出」を押してね"
+                     "（ボーカル単体がおすすめ）",
+                fill=SUB, font=("Yu Gothic UI", 13))
+            return
+        v0, v1 = self.pitch_roll_view
+        if v1 - v0 < 1:
+            v0, v1 = 0.0, dur
+        lo, hi = self._pitch_roll_range()
+        row_h = h / max(1, hi - lo + 1)
+        names = ["C", "C#", "D", "D#", "E", "F", "F#", "G",
+                 "G#", "A", "A#", "B"]
+        for m in range(lo, hi + 1):
+            y = h - (m - lo + 1) * row_h
+            if m % 12 == 0:
+                cv.create_line(0, y + row_h, w, y + row_h,
+                               fill=BORDER)
+                cv.create_text(
+                    22, y + row_h / 2,
+                    text=f"{names[m % 12]}{m // 12 - 1}",
+                    fill=SUB, font=("Yu Gothic UI", 9))
+            elif "#" not in names[m % 12]:
+                cv.create_line(0, y + row_h, w, y + row_h,
+                               fill="#1E2833")
+        for i, n in enumerate(notes):
+            if n["end"] < v0 or n["start"] > v1:
+                continue
+            x0 = 44 + (n["start"] - v0) / (v1 - v0) * (w - 48)
+            x1 = 44 + (n["end"] - v0) / (v1 - v0) * (w - 48)
+            # 元の音符 (薄い枠)
+            y0 = h - (n["midi"] - lo + 1) * row_h
+            cv.create_rectangle(
+                x0, y0 + 1, max(x0 + 3, x1), y0 + row_h - 1,
+                outline="#5A6B7A", fill="")
+            # ずらした後の音符 (本体)
+            m2 = n["midi"] + n["offset"]
+            y1 = h - (m2 - lo + 1) * row_h
+            main = n.get("main", True)
+            col = (ACCENT if n["offset"] else "#7FA8C9") \
+                if main else "#33465A"
+            play_t = getattr(self, "pitch_play_t", None)
+            sounding = play_t is not None and main and \
+                n["start"] <= play_t < n["end"]
+            if sounding:
+                col = "#FF3B30"
+            elif i == self.pitch_note_sel:
+                col = "#FFB35C"
+            cv.create_rectangle(
+                x0, y1 + 1, max(x0 + 3, x1), y1 + row_h - 1,
+                outline=col, fill=col)
+        play_t = getattr(self, "pitch_play_t", None)
+        if play_t is not None and v0 <= play_t <= v1:
+            px = 44 + (play_t - v0) / (v1 - v0) * (w - 48)
+            cv.create_line(px, 0, px, h, fill="#FF3B30",
+                           width=2)
+            cv.create_polygon(px - 6, 0, px + 6, 0, px, 9,
+                              fill="#FF3B30")
+        self._pitch_minimap_draw()
+        try:
+            sel = self.pitch_note_sel
+            if 0 <= sel < len(notes):
+                n = notes[sel]
+                self.pitch_note_label.configure(
+                    text=f"選択中: {_cut_fmt_time(n['start'])}〜"
+                         f"{_cut_fmt_time(n['end'])} "
+                         f"{names[n['midi'] % 12]}"
+                         f"{n['midi'] // 12 - 1} "
+                         f"({n['offset']:+d} 半音)")
+            else:
+                self.pitch_note_label.configure(
+                    text=f"主音{sum(1 for n in notes if n.get('main', True))}個"
+                         f" / 副音{sum(1 for n in notes if not n.get('main', True))}個")
+        except Exception:
+            pass
+
+    def _pitch_roll_note_at(self, x, y):
+        cv = self.pitch_roll
+        w, h = cv.winfo_width(), cv.winfo_height()
+        v0, v1 = self.pitch_roll_view
+        if v1 - v0 < 1:
+            v0, v1 = 0.0, self._pitch_dur()
+        t = v0 + (x - 44) / max(1, w - 48) * (v1 - v0)
+        lo, hi = self._pitch_roll_range()
+        row_h = h / max(1, hi - lo + 1)
+        midi = lo + int((h - y) / row_h)
+        best, best_d = -1, 1e9
+        for i, n in enumerate(self.pitch_notes):
+            if n["start"] - 0.05 <= t <= n["end"] + 0.05:
+                d = abs(n["midi"] + n["offset"] - midi)
+                if d < best_d:
+                    best, best_d = i, d
+        return best, midi
+
+    def _pitch_roll_press(self, e):
+        if not self.pitch_notes:
+            return
+        idx, _midi = self._pitch_roll_note_at(e.x, e.y)
+        if idx >= 0:
+            self._pitch_notes_snapshot()
+        self._pitch_roll_drag = {"idx": idx, "y": e.y,
+                                 "moved": False}
+        if idx >= 0:
+            self.pitch_note_sel = idx
+            self._pitch_roll_draw()
+
+    def _pitch_roll_drag(self, e):
+        drag = getattr(self, "_pitch_roll_drag", None)
+        if not drag or drag["idx"] < 0:
+            return
+        cv = self.pitch_roll
+        lo, hi = self._pitch_roll_range()
+        row_h = cv.winfo_height() / max(1, hi - lo + 1)
+        steps = int(round((drag["y"] - e.y) / max(4.0, row_h)))
+        if steps:
+            n = self.pitch_notes[drag["idx"]]
+            new = max(-12, min(12, n["offset"] + steps))
+            if new != n["offset"]:
+                n["offset"] = new
+                drag["y"] = e.y
+                drag["moved"] = True
+                self._pitch_roll_draw()
+
+    def _pitch_roll_release(self, e):
+        drag = getattr(self, "_pitch_roll_drag", None)
+        self._pitch_roll_drag = None
+        if not drag or drag["idx"] < 0:
+            return
+        self._pitch_notes_sync()
+        n = self.pitch_notes[drag["idx"]]
+        self._pitch_rt_update()
+        self._pitch_audition(n["midi"] + n["offset"])
+
+    def _pitch_note_shift(self, d):
+        sel = self.pitch_note_sel
+        if not (0 <= sel < len(self.pitch_notes)):
+            self._pitch_set_status("先に音符を選んでね")
+            return
+        self._pitch_notes_snapshot()
+        n = self.pitch_notes[sel]
+        n["offset"] = max(-12, min(12, n["offset"] + d)) \
+            if d else 0
+        self._pitch_notes_sync()
+        self._pitch_roll_draw()
+        self._pitch_rt_update()
+        self._pitch_audition(n["midi"] + n["offset"])
+
+    def _pitch_notes_random(self):
+        if not self.pitch_notes:
+            self._pitch_set_status(
+                "先に「主旋律を抽出」してね")
+            return
+        conf = {
+            "weak": (0.25, [1, -1, 2, -2]),
+            "normal": (0.45, [1, -1, 2, -2, 3, -3, 4, -4]),
+            "strong": (0.70, [2, -2, 3, -3, 4, -4, 5, -5,
+                              7, -7]),
+        }[self.pitch_rnd]
+        ratio, choices = conf
+        changed = 0
+        for n in [x for x in self.pitch_notes
+                  if x.get("main", True)]:
+            if random.random() < ratio:
+                n["offset"] = random.choice(choices)
+                changed += 1
+            else:
+                n["offset"] = 0
+        self._pitch_notes_sync()
+        self._pitch_roll_draw()
+        self._pitch_set_status(
+            f"メロディをランダムに変えました"
+            f"（{changed}/{len(self.pitch_notes)}音）。"
+            "「全体を試聴」で聴いてみてね")
+
+    def _pitch_roll_zoom(self, factor):
+        dur = self._pitch_dur()
+        if dur <= 0:
+            return
+        v0, v1 = self.pitch_roll_view
+        if v1 - v0 < 1:
+            v0, v1 = 0.0, dur
+        center = (v0 + v1) / 2
+        sel = self.pitch_note_sel
+        if 0 <= sel < len(self.pitch_notes):
+            center = self.pitch_notes[sel]["start"]
+        span = max(4.0, min(dur, (v1 - v0) * factor))
+        v0 = max(0.0, min(dur - span, center - span / 2))
+        self.pitch_roll_view = [v0, v0 + span]
+        self._pitch_roll_draw()
+
+    # ----- 音程ずらし: メロディ楽譜化 (2026-12-14 Suzu 依頼) -----
+    def _pitch_set_timbre(self, v):
+        self.pitch_timbre = v if v in (
+            "piano", "musicbox") else "piano"
+        self.settings["pitch_timbre"] = self.pitch_timbre
+        save_settings(self.settings)
+        for tv, b in getattr(self, "pitch_timbre_buttons",
+                             {}).items():
+            try:
+                self._chip(b, tv == self.pitch_timbre)
+            except Exception:
+                pass
+
+    def _pitch_set_engine(self, v):
+        self.pitch_engine = v if v in (
+            "piano", "basic") else "piano"
+        self.settings["pitch_engine"] = self.pitch_engine
+        save_settings(self.settings)
+        for ev, b in getattr(self, "pitch_engine_buttons",
+                             {}).items():
+            try:
+                self._chip(b, ev == self.pitch_engine)
+            except Exception:
+                pass
+
+    def _pitch_set_style(self, v):
+        self.pitch_style = v if v in (
+            "song", "plain") else "song"
+        self.settings["pitch_style"] = self.pitch_style
+        save_settings(self.settings)
+        for sv, b in getattr(self, "pitch_style_buttons",
+                             {}).items():
+            try:
+                self._chip(b, sv == self.pitch_style)
+            except Exception:
+                pass
+
+    def _pitch_melody_notes(self):
+        return [{"start": n["start"], "end": n["end"],
+                 "midi": n["midi"] + n["offset"]}
+                for n in self.pitch_notes
+                if n.get("main", True)]
+
+    def _pitch_melody_render(self, out_wav):
+        import json as _json
+        workdir = os.path.join(BASE, "work", "_pitch")
+        os.makedirs(workdir, exist_ok=True)
+        notes_json = os.path.join(workdir, "melody_notes.json")
+        with open(notes_json, "w", encoding="utf-8") as f:
+            _json.dump(self._pitch_melody_notes(), f)
+        script = os.path.join(BASE, "melody_synth.py")
+        r = subprocess.run(
+            [VENV_PY, script, notes_json, self.pitch_timbre,
+             out_wav, self.pitch_style],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess,
+                                  "CREATE_NO_WINDOW", 0),
+            timeout=300)
+        if r.returncode != 0 or not os.path.exists(out_wav):
+            raise RuntimeError(
+                (r.stderr or "演奏を作れませんでした")[-200:])
+
+    def _pitch_melody_play(self):
+        if not self.pitch_notes:
+            self._pitch_set_status(
+                "先に「主旋律を抽出」してね")
+            return
+        # リアルタイム演奏: 生成待ちなしで即鳴る
+        if self._pitch_rt_send({
+                "cmd": "play",
+                "notes": self._pitch_melody_notes(),
+                "timbre": self.pitch_timbre,
+                "style": self.pitch_style, "from": 0}):
+            self.pitch_play_t = 0.0
+            self._pitch_set_status(
+                "演奏中…（Spaceで停止、音符を触ると"
+                "その場で反映されます）")
+            self._pitch_roll_draw()
+            return
+        self._pitch_set_status("演奏エンジンを起動できませんでした")
+
+    def _pitch_melody_export(self):
+        if not self.pitch_notes:
+            self._pitch_set_status(
+                "先に「主旋律を抽出」してね")
+            return
+        stem = os.path.splitext(os.path.basename(
+            self.pitch_path or "メロディ"))[0]
+        timbre_jp = "ピアノ" if self.pitch_timbre == "piano" \
+            else "オルゴール"
+        os.makedirs(OUTDIR, exist_ok=True)
+        out_dir = OUTDIR
+        out = os.path.join(
+            out_dir, f"{stem}_メロディ_{timbre_jp}.wav")
+        n = 2
+        while os.path.exists(out):
+            out = os.path.join(
+                out_dir, f"{stem}_メロディ_{timbre_jp}_{n}.wav")
+            n += 1
+        try:
+            self._pitch_melody_render(out)
+        except Exception as e:
+            self._pitch_set_status(
+                f"書き出せませんでした（{e}）")
+            return
+        self._pitch_set_status(
+            f"書き出しました: {os.path.basename(out)}")
+
+    def _pitch_melody_midi(self):
+        if not self.pitch_notes:
+            self._pitch_set_status(
+                "先に「主旋律を抽出」してね")
+            return
+        import json as _json
+        stem = os.path.splitext(os.path.basename(
+            self.pitch_path or "メロディ"))[0]
+        os.makedirs(OUTDIR, exist_ok=True)
+        out_dir = OUTDIR
+        out = os.path.join(out_dir, f"{stem}_メロディ.mid")
+        n = 2
+        while os.path.exists(out):
+            out = os.path.join(out_dir,
+                               f"{stem}_メロディ_{n}.mid")
+            n += 1
+        workdir = os.path.join(BASE, "work", "_pitch")
+        os.makedirs(workdir, exist_ok=True)
+        notes_json = os.path.join(workdir, "melody_notes.json")
+        with open(notes_json, "w", encoding="utf-8") as f:
+            _json.dump(self._pitch_melody_notes(), f)
+        script = os.path.join(BASE, "melody_synth.py")
+        r = subprocess.run(
+            [VENV_PY, script, "--midi", notes_json, out],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess,
+                                  "CREATE_NO_WINDOW", 0),
+            timeout=120)
+        if r.returncode != 0 or not os.path.exists(out):
+            self._pitch_set_status("MIDIを書き出せませんでした")
+            return
+        self._pitch_set_status(
+            f"MIDIを書き出しました: {os.path.basename(out)}")
+
+    def _pitch_one_note_random(self):
+        """一音だけずらす: 後半寄りの音符を1つ選んで
+        少しだけ音程を変える (似てるけど違う、用)。"""
+        if not self.pitch_notes:
+            self._pitch_set_status(
+                "先に「主旋律を抽出」してね")
+            return
+        mains = [i for i, n in enumerate(self.pitch_notes)
+                 if n.get("main", True)]
+        for n in self.pitch_notes:
+            n["offset"] = 0
+        start_idx = int(len(mains) * 0.4)
+        idx = mains[random.randrange(start_idx, len(mains))] \
+            if len(mains) > 2 else (mains[0] if mains else 0)
+        offset = random.choice([1, 2, 1, 2, -1, -2])
+        self.pitch_notes[idx]["offset"] = offset
+        self.pitch_note_sel = idx
+        self._pitch_notes_sync()
+        self._pitch_roll_draw()
+        self._pitch_set_status(
+            f"{_cut_fmt_time(self.pitch_notes[idx]['start'])}"
+            f" の音を {offset:+d} 半音ずらしました。"
+            "「楽譜として演奏」で聴いてみてね")
+
+    # ----- メロディ編集: 追加/削除/赤バー/RT演奏 -----
+    def _pitch_notes_snapshot(self):
+        import copy
+        self.pitch_undo.append(copy.deepcopy(self.pitch_notes))
+        if len(self.pitch_undo) > 30:
+            self.pitch_undo.pop(0)
+
+    def _pitch_notes_undo(self):
+        if not self.pitch_undo:
+            return
+        self.pitch_notes = self.pitch_undo.pop()
+        self.pitch_note_sel = -1
+        self._pitch_notes_sync()
+        self._pitch_roll_draw()
+        self._pitch_rt_update()
+
+    def _pitch_note_delete(self, idx=None):
+        if idx is None:
+            idx = self.pitch_note_sel
+        if not (0 <= idx < len(self.pitch_notes)):
+            return
+        self._pitch_notes_snapshot()
+        del self.pitch_notes[idx]
+        self.pitch_note_sel = -1
+        self._pitch_notes_sync()
+        self._pitch_roll_draw()
+        self._pitch_rt_update()
+        self._pitch_set_status("音符を消しました")
+
+    def _pitch_main_only(self):
+        """副音を全部消して主音だけ残す (Ctrl+Zで戻せる)。"""
+        subs = [n for n in self.pitch_notes
+                if not n.get("main", True)]
+        if not subs:
+            self._pitch_set_status("副音はありません")
+            return
+        self._pitch_notes_snapshot()
+        self.pitch_notes = [n for n in self.pitch_notes
+                            if n.get("main", True)]
+        self.pitch_note_sel = -1
+        self._pitch_notes_sync()
+        self._pitch_roll_draw()
+        self._pitch_rt_update()
+        self._pitch_set_status(
+            f"副音{len(subs)}個を消して主音だけにしました"
+            "（Ctrl+Zで戻せます）")
+
+    def _pitch_note_add_at(self, x, y):
+        cv = self.pitch_roll
+        w, h = cv.winfo_width(), cv.winfo_height()
+        v0, v1 = self.pitch_roll_view
+        if v1 - v0 < 1:
+            v0, v1 = 0.0, self._pitch_dur()
+        t = v0 + (x - 44) / max(1, w - 48) * (v1 - v0)
+        lo, hi = self._pitch_roll_range()
+        row_h = h / max(1, hi - lo + 1)
+        midi = lo + int((h - y) / row_h)
+        if t < 0 or not (21 <= midi <= 108):
+            return
+        self._pitch_notes_snapshot()
+        self.pitch_notes.append({
+            "start": round(max(0.0, t), 3),
+            "end": round(max(0.0, t) + 0.5, 3),
+            "midi": int(midi), "offset": 0, "main": True})
+        self.pitch_notes.sort(key=lambda n: n["start"])
+        self.pitch_note_sel = self.pitch_notes.index(
+            min(self.pitch_notes,
+                key=lambda n: abs(n["start"] - t)
+                + abs(n["midi"] - midi) * 10))
+        self._pitch_notes_sync()
+        self._pitch_roll_draw()
+        self._pitch_rt_update()
+        self._pitch_audition(midi)
+
+    def _pitch_roll_wheel(self, e):
+        # カット編集と同じくホイールで拡大縮小 (カーソル中心)
+        dur = self._pitch_dur()
+        if dur <= 0:
+            return
+        v0, v1 = self.pitch_roll_view
+        if v1 - v0 < 1:
+            v0, v1 = 0.0, dur
+        w = self.pitch_roll.winfo_width()
+        center = v0 + (e.x - 44) / max(1, w - 48) * (v1 - v0)
+        factor = 0.8 if e.delta > 0 else 1.25
+        span = max(3.0, min(dur, (v1 - v0) * factor))
+        frac = (center - v0) / max(0.001, v1 - v0)
+        nv0 = max(0.0, min(dur - span, center - span * frac))
+        self.pitch_roll_view = [nv0, nv0 + span]
+        self._pitch_roll_draw()
+
+    def _pitch_minimap_draw(self):
+        cv = getattr(self, "pitch_minimap", None)
+        if cv is None:
+            return
+        try:
+            w, h = cv.winfo_width(), cv.winfo_height()
+        except Exception:
+            return
+        if w < 10 or h < 10:
+            return
+        cv.delete("all")
+        dur = self._pitch_dur()
+        if dur <= 0:
+            return
+        notes = getattr(self, "pitch_notes", [])
+        if notes:
+            lo = min(n["midi"] for n in notes)
+            hi = max(n["midi"] for n in notes)
+            span = max(12, hi - lo)
+            for n in notes:
+                x0 = 44 + n["start"] / dur * (w - 48)
+                x1 = 44 + n["end"] / dur * (w - 48)
+                y = h - 3 - (n["midi"] - lo) / span * (h - 6)
+                col = ACCENT if n.get("main", True) else "#44586B"
+                cv.create_line(x0, y, max(x0 + 2, x1), y,
+                               fill=col, width=2)
+        v0, v1 = self.pitch_roll_view
+        if v1 - v0 >= 1:
+            x0 = 44 + v0 / dur * (w - 48)
+            x1 = 44 + v1 / dur * (w - 48)
+            cv.create_rectangle(x0, 1, x1, h - 1,
+                                outline="#37C8D9", width=2)
+        t = getattr(self, "pitch_play_t", None)
+        if t is not None:
+            x = 44 + t / dur * (w - 48)
+            cv.create_line(x, 0, x, h, fill="#FF3B30", width=2)
+
+    def _pitch_minimap_click(self, e):
+        dur = self._pitch_dur()
+        if dur <= 0:
+            return
+        w = self.pitch_minimap.winfo_width()
+        center = (e.x - 44) / max(1, w - 48) * dur
+        v0, v1 = self.pitch_roll_view
+        span = (v1 - v0) if v1 - v0 >= 1 else dur
+        nv0 = max(0.0, min(dur - span, center - span / 2))
+        self.pitch_roll_view = [nv0, nv0 + span]
+        self._pitch_roll_draw()
+
+    # ----- リアルタイム演奏 (melody_rt.py サブプロセス) -----
+    def _pitch_rt_ensure(self):
+        proc = getattr(self, "pitch_rt_proc", None)
+        if proc is not None and proc.poll() is None:
+            return proc
+        script = os.path.join(BASE, "melody_rt.py")
+        try:
+            proc = subprocess.Popen(
+                [VENV_PY, script], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess,
+                                      "CREATE_NO_WINDOW", 0))
+        except Exception:
+            return None
+        self.pitch_rt_proc = proc
+
+        def reader():
+            try:
+                for line in proc.stdout:
+                    try:
+                        data = json.loads(line)
+                    except Exception:
+                        continue
+                    if "t" in data:
+                        t = data["t"]
+
+                        def upd(tt=t):
+                            self.pitch_play_t = tt
+                            self._pitch_roll_draw()
+                        try:
+                            self.after(0, upd)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        threading.Thread(target=reader, daemon=True).start()
+        return proc
+
+    def _pitch_rt_send(self, obj):
+        proc = self._pitch_rt_ensure()
+        if proc is None:
+            return False
+        try:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+            return True
+        except Exception:
+            self.pitch_rt_proc = None
+            return False
+
+    def _pitch_rt_update(self):
+        if getattr(self, "pitch_play_t", None) is not None:
+            self._pitch_rt_send({
+                "cmd": "update",
+                "notes": self._pitch_melody_notes()})
+
+    def _pitch_audition(self, midi):
+        """音程を触った時にその音をすぐ鳴らす。"""
+        self._pitch_rt_send({
+            "cmd": "audition", "midi": int(midi),
+            "timbre": self.pitch_timbre})
+
+    def _pitch_key(self, e):
+        # 入力欄にフォーカスがある時はショートカット無効
+        try:
+            focus = str(self.focus_get())
+        except Exception:
+            focus = ""
+        if "entry" in focus.lower():
+            return
+        key = e.keysym
+        if key == "space":
+            if getattr(self, "pitch_play_t", None) is not None:
+                self._pitch_stop()
+            else:
+                self._pitch_melody_play()
+            return "break"
+        if key in ("Delete", "BackSpace"):
+            self._pitch_note_delete()
+            return "break"
+        if key == "Up":
+            self._pitch_note_shift(1)
+            return "break"
+        if key == "Down":
+            self._pitch_note_shift(-1)
+            return "break"
+        if key in ("Left", "Right"):
+            mains = [i for i, n in enumerate(self.pitch_notes)
+                     if n.get("main", True)]
+            if mains:
+                cur = self.pitch_note_sel
+                if cur not in mains:
+                    nxt = mains[0]
+                else:
+                    pos = mains.index(cur)
+                    pos = max(0, min(len(mains) - 1,
+                                     pos + (1 if key == "Right"
+                                            else -1)))
+                    nxt = mains[pos]
+                self.pitch_note_sel = nxt
+                n = self.pitch_notes[nxt]
+                self._pitch_roll_draw()
+                self._pitch_audition(n["midi"] + n["offset"])
+            return "break"
+        if key in ("plus", "equal"):
+            self._pitch_roll_zoom(0.6)
+            return "break"
+        if key == "minus":
+            self._pitch_roll_zoom(1.6)
+            return "break"
+        return None
+
+    def _pitch_add_segment(self):
+        s0, s1 = self.pitch_sel
+        if not self.pitch_path or s1 - s0 < 0.05:
+            self._pitch_set_status(
+                "先に波形をドラッグして範囲を選んでね")
+            return
+        if abs(self.pitch_shift) < 0.01:
+            self._pitch_set_status(
+                "音程が ±0 だよ。スライダーでずらしてね")
+            return
+        self.pitch_segments.append(
+            {"start": round(s0, 3), "end": round(s1, 3),
+             "shift": self.pitch_shift})
+        self._pitch_segments_refresh()
+        self._pitch_draw()
+        self._pitch_set_status(
+            f"{_cut_fmt_time(s0)}〜{_cut_fmt_time(s1)} を "
+            f"{self.pitch_shift:+.1f} 半音にしました")
+
+    def _pitch_segments_refresh(self):
+        lb = getattr(self, "pitch_list", None)
+        if lb is None:
+            return
+        try:
+            lb.delete(0, "end")
+            for i, seg in enumerate(self.pitch_segments, 1):
+                lb.insert(
+                    "end",
+                    f"{i}. {_cut_fmt_time(seg['start'])} 〜 "
+                    f"{_cut_fmt_time(seg['end'])}　"
+                    f"{seg['shift']:+.1f} 半音")
+        except Exception:
+            pass
+
+    def _pitch_list_click(self, _e=None):
+        try:
+            sel = self.pitch_list.curselection()
+        except Exception:
+            return
+        if not sel or sel[0] >= len(self.pitch_segments):
+            return
+        seg = self.pitch_segments[sel[0]]
+        self.pitch_sel = [seg["start"], seg["end"]]
+        self.pitch_cursor = seg["start"]
+        self._pitch_shift_set(seg["shift"])
+        self._pitch_draw()
+        self._pitch_preview_range(seg["start"], seg["end"],
+                                  seg["shift"])
+
+    def _pitch_del_segment(self):
+        try:
+            sel = self.pitch_list.curselection()
+        except Exception:
+            sel = ()
+        if sel and sel[0] < len(self.pitch_segments):
+            self.pitch_segments.pop(sel[0])
+            self._pitch_segments_refresh()
+            self._pitch_draw()
+
+    def _pitch_clear_segments(self):
+        self.pitch_segments = []
+        self._pitch_segments_refresh()
+        self._pitch_draw()
+
+    def _pitch_key_delete(self, _e=None):
+        try:
+            if isinstance(self.focus_get(), tk.Entry):
+                return
+        except Exception:
+            pass
+        self._pitch_del_segment()
+
+    def _pitch_key_space(self, _e=None):
+        try:
+            if isinstance(self.focus_get(), tk.Entry):
+                return
+        except Exception:
+            pass
+        if getattr(self, "pitch_play", None):
+            self._pitch_stop()
+        else:
+            self._pitch_preview_all()
+        return "break"
+
+    def _pitch_set_fmt(self, v):
+        self.pitch_format = v if v in ("wav", "mp3", "flac") \
+            else "wav"
+        self.settings["pitch_format"] = self.pitch_format
+        save_settings(self.settings)
+        for fv, b in getattr(self, "pitch_fmt_buttons",
+                             {}).items():
+            self._chip(b, fv == self.pitch_format)
+
+    # ----- 音程ずらし: レンダリングと試聴・書き出し -----
+    def _pitch_render(self, out_path, fmt, segments=None,
+                      start=0.0, end=None):
+        """区間ごとの移調を適用して out_path へ書き出す (同期)。
+        segments=None なら全体、start/end 指定時はその範囲だけを
+        1区間として扱う。失敗時は RuntimeError。"""
+        ff = self._ffmpeg_gui()
+        if not ff:
+            raise RuntimeError("ffmpegが見つかりません")
+        dur = self._pitch_dur()
+        if end is None:
+            end = dur
+        if segments is None:
+            spans = _pitch_spans(self.pitch_segments, dur)
+        else:
+            spans = [(start, end, segments)]
+        script = _pitch_filter_script(spans)
+        workdir = os.path.join(BASE, "work", "_pitch")
+        os.makedirs(workdir, exist_ok=True)
+        spath = os.path.join(
+            workdir, f"filter_{os.getpid()}_"
+                     f"{int(time.time() * 1000)}.txt")
+        with open(spath, "w", encoding="utf-8") as f:
+            f.write(script)
+        cmd = [ff, "-y", "-v", "error", "-i", self.pitch_path,
+               "-/filter_complex", spath,
+               "-map", "[out]", "-ac", "2", "-ar", "44100"]
+        if fmt == "mp3":
+            cmd += ["-codec:a", "libmp3lame", "-b:a", "320k"]
+        elif fmt == "flac":
+            cmd += ["-codec:a", "flac"]
+        cmd.append(out_path)
+        try:
+            r = subprocess.run(
+                cmd, capture_output=True,
+                creationflags=getattr(subprocess,
+                                      "CREATE_NO_WINDOW", 0),
+                timeout=1800)
+        finally:
+            try:
+                os.remove(spath)
+            except Exception:
+                pass
+        if r.returncode != 0 or not os.path.exists(out_path):
+            raise RuntimeError(
+                "書き出しに失敗しました: "
+                + (r.stderr or b"").decode("utf-8", "replace")[-300:])
+
+    def _pitch_stop(self):
+        if getattr(self, "pitch_play_t", None) is not None:
+            self._pitch_rt_send({"cmd": "stop"})
+        self.pitch_play_t = None
+        self._pitch_roll_draw()
+        self.pitch_play = None
+        if getattr(self, "_pitch_after", None):
+            try:
+                self.after_cancel(self._pitch_after)
+            except Exception:
+                pass
+            self._pitch_after = None
+        try:
+            winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception:
+            pass
+        self._pitch_draw()
+
+    def _pitch_play_file(self, path, offset, length):
+        self._pitch_stop()
+        if self._play_wav(path):
+            self.pitch_play = {"t0": time.monotonic(),
+                               "offset": offset,
+                               "end": offset + length}
+            self._pitch_tick()
+
+    def _pitch_tick(self):
+        play = getattr(self, "pitch_play", None)
+        if not play:
+            return
+        pos = play["offset"] + (time.monotonic() - play["t0"])
+        if pos >= play["end"]:
+            self.pitch_cursor = min(play["end"],
+                                    self._pitch_dur())
+            self.pitch_play = None
+            self._pitch_draw()
+            return
+        self._pitch_draw()
+        self._pitch_after = self.after(50, self._pitch_tick)
+
+    def _pitch_preview_range(self, start, end, shift):
+        if not self.pitch_path or end - start < 0.05:
+            return
+        self._pitch_set_status("試聴を用意しています…")
+
+        def work():
+            tmp = os.path.join(BASE, "work", "_pitch",
+                               "preview_sel.wav")
+            try:
+                os.makedirs(os.path.dirname(tmp), exist_ok=True)
+                self._pitch_render(tmp, "wav", segments=shift,
+                                   start=start, end=end)
+                err = None
+            except Exception as e:
+                err = str(e)
+
+            def done():
+                if err:
+                    self._pitch_set_status(err)
+                else:
+                    self._pitch_set_status(
+                        f"試聴中 {_cut_fmt_time(start)}〜"
+                        f"{_cut_fmt_time(end)} "
+                        f"{shift:+.1f} 半音")
+                    self._pitch_play_file(tmp, start, end - start)
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pitch_preview_sel(self):
+        s0, s1 = self.pitch_sel
+        if s1 - s0 < 0.05:
+            self._pitch_set_status(
+                "先に波形をドラッグして範囲を選んでね")
+            return
+        self._pitch_preview_range(s0, s1, self.pitch_shift)
+
+    def _pitch_preview_all(self):
+        if not self.pitch_path or not self._pitch_dur():
+            self._pitch_set_status("先にファイルを選んでね")
+            return
+        self._pitch_set_status("全体の試聴を用意しています…")
+
+        def work():
+            tmp = os.path.join(BASE, "work", "_pitch",
+                               "preview_all.wav")
+            try:
+                os.makedirs(os.path.dirname(tmp), exist_ok=True)
+                self._pitch_render(tmp, "wav")
+                err = None
+            except Exception as e:
+                err = str(e)
+
+            def done():
+                if err:
+                    self._pitch_set_status(err)
+                else:
+                    self._pitch_set_status("全体を試聴中")
+                    self._pitch_play_file(tmp, 0.0,
+                                          self._pitch_dur())
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pitch_export(self):
+        if not self.pitch_path or not self._pitch_dur():
+            self._pitch_set_status("先にファイルを選んでね")
+            return
+        if not self.pitch_segments:
+            self._pitch_set_status(
+                "区間がまだないよ。範囲を選んで「この範囲に適用」"
+                "してね")
+            return
+        name = ""
+        try:
+            name = self.pitch_name_entry.get().strip()
+        except Exception:
+            pass
+        if not name:
+            stem = os.path.splitext(
+                os.path.basename(self.pitch_path))[0]
+            name = stem + "_音程ずらし"
+        for ch in '\\/:*?"<>|':
+            name = name.replace(ch, "_")
+        os.makedirs(OUTDIR, exist_ok=True)
+        out = os.path.join(OUTDIR, f"{name}.{self.pitch_format}")
+        if os.path.exists(out):
+            i = 2
+            while os.path.exists(
+                    os.path.join(
+                        OUTDIR,
+                        f"{name}_{i}.{self.pitch_format}")):
+                i += 1
+            out = os.path.join(
+                OUTDIR, f"{name}_{i}.{self.pitch_format}")
+        self._pitch_set_status("書き出しています…")
+
+        def work():
+            try:
+                self._pitch_render(out, self.pitch_format)
+                err = None
+            except Exception as e:
+                err = str(e)
+
+            def done():
+                if err:
+                    self._pitch_set_status(err)
+                else:
+                    self._pitch_set_status(
+                        f"書き出しました: {os.path.basename(out)}")
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
     def _cut_btn(self, parent, text, width, command, accent=False):
         b = ctk.CTkButton(
             parent, text=text, width=width, height=26, corner_radius=0,
@@ -6594,7 +8544,7 @@ class App(_Base):
         self.cut_total_label.pack(side="left", padx=(12, 0))
         self._label(
             lhdr, "Space=再生/停止 Enter=追加 Delete=削除 "
-                  "Ctrl+Z=元に戻す（区間をダブルクリックで表示）",
+                  "Ctrl+Z=元に戻す（区間をクリックで再生）",
             10, "normal", SUB).pack(side="right")
         lframe = ctk.CTkFrame(dlg, fg_color=PANEL2)
         lframe.pack(fill="x", padx=8)
@@ -6610,7 +8560,7 @@ class App(_Base):
                           command=self.cut_list.yview)
         sb.pack(side="right", fill="y")
         self.cut_list.configure(yscrollcommand=sb.set)
-        self.cut_list.bind("<Double-Button-1>",
+        self.cut_list.bind("<ButtonRelease-1>",
                            self._cut_list_jump)
         brow = ctk.CTkFrame(dlg, fg_color=PANEL2)
         brow.pack(fill="x", padx=8, pady=(4, 2))
@@ -6624,11 +8574,26 @@ class App(_Base):
                       self._cut_list_delete).pack(side="left", padx=2)
         self._cut_btn(brow, "全部消す", 84,
                       self._cut_list_clear).pack(side="left", padx=2)
-        self._cut_btn(brow, "▶ 繋げた結果を試聴", 156,
-                      self._cut_preview_joined).pack(
+        self._cut_btn(brow, "▶ 区間リストを試聴", 156,
+                      self._cut_preview_list).pack(
             side="left", padx=(12, 2))
+        self._label(brow, "試聴の仕方", 11, "bold").pack(
+            side="left", padx=(12, 2))
+        self.cut_play_mode_buttons = {}
+        for _v, _t in (("seq", "順番に再生"),
+                       ("joined", "繋げて再生"),
+                       ("repeat", "リピート")):
+            _b = self._cut_btn(
+                brow, _t, 92,
+                lambda vv=_v: self._cut_set_play_mode(vv))
+            _b.pack(side="left", padx=2)
+            self.cut_play_mode_buttons[_v] = _b
+        self._cut_set_play_mode(self.cut_play_mode)
         self.cut_note_label = self._label(
-            dlg, "波形をドラッグして使いたい範囲を選んでね。"
+            dlg, "波形をクリックすると赤いバーがその位置に来て、"
+                 "範囲を選んでいなくてもSpaceでそこから再生できます。"
+                 "波形をドラッグすると範囲選択、"
+                 "区間リストはクリックでその区間を再生、"
                  "再生中の赤いバーはドラッグで移動できて、"
                  "波形下の全体図は枠をドラッグすると表示位置が動きます。"
                  "ファイルはこのウィンドウにドロップでも追加できます。"
@@ -7015,12 +8980,11 @@ class App(_Base):
                     fill=CUT_SEG_LABEL if _same else "#9A8AB5",
                     anchor="nw",
                     font=("Yu Gothic UI", 9, "bold"))
-        # 選択端とカーソル
-        for sec, color in ((s0, ACCENT), (s1, ACCENT),
-                           (self.cut_cursor, "#FFFFFF")):
-            if v0 <= sec <= v1 and (sec > 0 or color == ACCENT):
+        # 選択端 (クリック位置は赤バーで示す)
+        for sec in (s0, s1):
+            if v0 <= sec <= v1:
                 x = x_of(sec)
-                cv.create_line(x, 0, x, h, fill=color)
+                cv.create_line(x, 0, x, h, fill=ACCENT)
         # 時間目盛り (表示範囲を4分割)
         for i in range(5):
             sec = v0 + span * i / 4
@@ -7101,20 +9065,29 @@ class App(_Base):
             self._cut_seek_drag = None
             self._cut_seek_to(drag["sec"], drag.get("span"))
             return
-        if self._cut_drag_x is not None and \
-                abs(event.x - self._cut_drag_x) < 3:
-            sec = self._cut_wave_sec(event.x)
-            self.cut_cursor = sec
-            self.cut_sel = [sec, sec]
+        if self._cut_drag_x is not None:
+            if abs(event.x - self._cut_drag_x) < 3:
+                # クリック: 赤バーをその位置へ置く (選択はなし)
+                sec = self._cut_wave_sec(event.x)
+                self.cut_cursor = sec
+                self.cut_sel = [sec, sec]
+            else:
+                # 範囲選択: 赤バーは選択の頭に置く
+                self.cut_cursor = self.cut_sel[0]
             self._cut_sel_sync()
             self._cut_wave_draw()
+            if abs(event.x - self._cut_drag_x) < 3 and \
+                    getattr(self, "cut_play", None):
+                # 再生中にクリックしたらその位置から再生し直す
+                self._cut_play_from_cursor()
         self._cut_drag_x = None
 
     def _cut_wave_hover(self, event):
         # 赤バーの上では掴めるカーソルにする
         try:
             line_x = self._cut_play_line_x()
-            near = line_x is not None and \
+            near = bool(getattr(self, "cut_play", None)) and \
+                line_x is not None and \
                 abs(event.x - line_x) <= \
                 (10 if event.y <= 14 else 7)
             self.cut_wave.configure(
@@ -7259,9 +9232,14 @@ class App(_Base):
             sec = drag["sec"]
         else:
             pos = self._cut_play_pos()
-            if pos is None or pos[0] != self._cut_cur_path():
+            if pos is not None:
+                if pos[0] != self._cut_cur_path():
+                    return
+                sec = pos[1]
+            elif self._cut_cur_path() is not None:
+                sec = self.cut_cursor
+            else:
                 return
-            sec = pos[1]
         x = _cut_map_x(sec, dur, w)
         cv.create_line(x, 0, x, h, fill=CUT_PLAY_RED, width=2,
                        tags="cut_map_tick")
@@ -7437,11 +9415,18 @@ class App(_Base):
                 pass
 
     def _cut_stop_playback(self):
-        """カット編集の再生を止めて赤ラインを消す。"""
+        """カット編集の再生を止める。赤バーは止めた位置に残す。"""
+        self.cut_seq = None
+        pos = self._cut_play_pos()
+        if pos is not None and pos[0] == self._cut_cur_path():
+            self.cut_cursor = pos[1]
+            if self.cut_sel[1] <= self.cut_sel[0]:
+                self.cut_sel = [pos[1], pos[1]]
         self._cut_play_token = \
             getattr(self, "_cut_play_token", 0) + 1
         self._cut_play_clear()
         self._stop_sound()
+        self._cut_draw_play_line()
         self._cut_vid_refresh()
 
     def _cut_play_span(self):
@@ -7476,9 +9461,14 @@ class App(_Base):
             sec = drag["sec"]
         else:
             pos = self._cut_play_pos()
-            if pos is None or pos[0] != self._cut_cur_path():
+            if pos is not None:
+                if pos[0] != self._cut_cur_path():
+                    return None
+                sec = pos[1]
+            elif self._cut_cur_path() is not None:
+                sec = self.cut_cursor
+            else:
                 return None
-            sec = pos[1]
         v0, v1 = self._cut_view_range()
         if not (v0 <= sec <= v1):
             return None
@@ -7502,6 +9492,8 @@ class App(_Base):
         if span["path"] != self._cut_cur_path():
             return None
         info = play.get("seek") or {}
+        if info.get("kind") == "seq":
+            return None
         if info.get("kind") == "range":
             lo, hi = info["start"], info["end"]
         else:
@@ -7608,13 +9600,17 @@ class App(_Base):
             sec = drag["sec"]
         else:
             pos = self._cut_play_pos()
-            if pos is None:
+            if pos is not None:
+                path, sec = pos
+                if path != self._cut_cur_path():
+                    self._cut_map_tick_draw()
+                    return  # 別ファイルの区間を再生中は出さない
+            elif self._cut_cur_path() is not None and \
+                    self._cut_duration() > 0:
+                sec = self.cut_cursor
+            else:
                 self._cut_map_tick_draw()
                 return
-            path, sec = pos
-            if path != self._cut_cur_path():
-                self._cut_map_tick_draw()
-                return  # 別ファイルの区間を再生中は出さない
         v0, v1 = self._cut_view_range()
         if not (v0 <= sec <= v1):
             self._cut_map_tick_draw()
@@ -7655,12 +9651,30 @@ class App(_Base):
             return
         if total is not None and \
                 time.monotonic() - play["t0"] >= total:
-            # 再生終了: 赤ラインを消して再生中フラグも戻す
+            # 再生終了: 赤バーは終わった位置に残す
+            spans = play.get("spans") or []
+            if spans and spans[-1]["path"] == \
+                    self._cut_cur_path():
+                end = spans[-1]["end"]
+                if end is None:
+                    end = self._cut_duration()
+                self.cut_cursor = end
+                if self.cut_sel[1] <= self.cut_sel[0]:
+                    self.cut_sel = [end, end]
+            if getattr(self, "cut_seq", None):
+                self._cut_seq_advance()
+                return
             self._cut_play_clear()
+            self._cut_list_highlight(None)
+            self._cut_draw_play_line()
             self._now_playing = None
             self._set_play_btn(False)
             self._cut_vid_refresh()
             return
+        _got = self._cut_play_span()
+        if _got is not None and \
+                _got[0].get("seg_index") is not None:
+            self._cut_list_highlight(_got[0]["seg_index"])
         self._cut_draw_play_line()
         self._cut_vid_tick()
         try:
@@ -7675,6 +9689,8 @@ class App(_Base):
         self.cut_play = {"spans": spans, "total": total,
                          "t0": time.monotonic(),
                          "seek": seek_info}
+        if spans and spans[0].get("seg_index") is not None:
+            self._cut_list_highlight(spans[0]["seg_index"])
         self._cut_draw_play_line()
         self._cut_vid_playback_start()
         try:
@@ -7742,13 +9758,39 @@ class App(_Base):
                 pass
         threading.Thread(target=work, daemon=True).start()
 
-    def _cut_play_selection(self):
+    def _cut_play_from_cursor(self):
+        """範囲選択がないとき: 赤バーの位置から最後まで再生。"""
+        path = self._cut_cur_path()
+        src_path = self._cut_audio_path(path) if path else None
+        dur = self._cut_duration(path) if path else 0.0
+        if not path or not src_path or dur <= 0:
+            self._cut_set_status("先にファイルを追加してね")
+            return
+        start = max(0.0, min(self.cut_cursor, dur))
+        if dur - start < 0.05:
+            start = 0.0  # 最後まで来ていたら頭から
+        self.cut_cursor = start
+        self.cut_sel = [start, start]
+        spans = [{"offset": 0.0, "path": path,
+                  "start": start, "end": dur}]
+        seek_info = {"kind": "range", "path": path,
+                     "src": src_path, "start": 0.0, "end": dur}
+        self._cut_sel_sync()
+        self._cut_play_extract(
+            src_path, start, dur - start, spans, dur - start,
+            seek_info,
+            status=f"再生中: {_cut_fmt_time(start)} から")
+
+    def _cut_play_selection(self, seg_index=None):
         path = self._cut_cur_path()
         s0, s1 = self.cut_sel
         src_path = self._cut_audio_path(path) if path else None
-        if not path or not src_path or s1 - s0 < 0.05:
-            self._cut_set_status(
-                "再生する範囲を波形で選んでね")
+        if not path or not src_path:
+            self._cut_set_status("先にファイルを追加してね")
+            return
+        if s1 - s0 < 0.05:
+            # 範囲選択なし: 赤バーの位置から再生
+            self._cut_play_from_cursor()
             return
         ff = self._ffmpeg_gui()
         if not ff:
@@ -7758,7 +9800,8 @@ class App(_Base):
         self._cut_stop_playback()
         token = self._cut_play_token
         spans = [{"offset": 0.0, "path": path,
-                  "start": s0, "end": s1}]
+                  "start": s0, "end": s1,
+                  "seg_index": seg_index}]
         seek_info = {"kind": "range", "path": path,
                      "src": src_path, "start": s0, "end": s1}
         self._cut_set_status("選択範囲を再生中…")
@@ -8198,6 +10241,10 @@ class App(_Base):
             pass
         # 追加/削除/並べ替え/元に戻すを紫枠へ即反映する
         self._cut_wave_draw()
+        _pi = getattr(self, "_cut_playing_idx", None)
+        if _pi is not None:
+            self._cut_playing_idx = None
+            self._cut_list_highlight(_pi)
 
     def _cut_add_selection(self):
         path = self._cut_cur_path()
@@ -8283,8 +10330,14 @@ class App(_Base):
         self._cut_show_current()
         # _cut_show_current は範囲外選択を全体に戻すので再設定
         self.cut_sel = [seg["start"], seg["end"]]
+        self.cut_cursor = seg["start"]
         self._cut_sel_sync()
         self._cut_wave_draw()
+        # クリックした区間から再生する (方式による)
+        if self.cut_play_mode in ("seq", "repeat"):
+            self._cut_seq_start(idx)
+        else:
+            self._cut_play_selection(seg_index=idx)
 
     # ----- カット編集: 無音の自動カット -----
     def _cut_auto_silence(self, all_files):
@@ -8631,6 +10684,183 @@ class App(_Base):
                 pass
         threading.Thread(target=work, daemon=True).start()
 
+    # ----- カット編集: 区間リストの順番再生 (2026-12-14) -----
+    # 繋げた結果の試聴は合成 (レンダリング) していたが、区間を
+    # 1→2→3…と順番に鳴らす方式も選べるようにする。再生中の
+    # 区間はリストでハイライトする。
+    def _cut_set_play_mode(self, mode):
+        self.cut_play_mode = mode if mode in (
+            "seq", "joined", "repeat") else "seq"
+        self.settings["cut_play_mode"] = self.cut_play_mode
+        save_settings(self.settings)
+        for v, b in getattr(self, "cut_play_mode_buttons",
+                            {}).items():
+            try:
+                self._chip(b, v == self.cut_play_mode)
+            except Exception:
+                pass
+
+    def _cut_list_highlight(self, idx):
+        """再生中の区間をリストで目立たせる (None で解除)。"""
+        prev = getattr(self, "_cut_playing_idx", None)
+        if prev == idx:
+            return
+        self._cut_playing_idx = idx
+        lb = getattr(self, "cut_list", None)
+        if lb is None:
+            return
+        try:
+            if not lb.winfo_exists():
+                return
+            if prev is not None and prev < lb.size():
+                lb.itemconfig(prev, background=ENTRY_BG,
+                              foreground=TEXT)
+            if idx is not None and idx < lb.size():
+                lb.itemconfig(idx, background=ACCENT,
+                              foreground="#04222B")
+                lb.selection_clear(0, "end")
+                lb.selection_set(idx)
+                lb.see(idx)
+        except Exception:
+            pass
+
+    def _cut_preview_list(self):
+        """区間リスト試聴ボタン: 選択中の方式で再生する。"""
+        if not self.cut_segments:
+            self._cut_set_status("試聴する区間がありません")
+            return
+        if self.cut_play_mode == "joined":
+            self._cut_preview_joined()
+        else:
+            self._cut_seq_start(0)
+
+    def _cut_seq_start(self, start_idx):
+        """区間を順番に再生する (repeat 方式では最後まで行ったら
+        頭に戻って繰り返す)。合成はせず区間ごとに切り出して鳴らす。"""
+        if not self.cut_segments:
+            return
+        ff = self._ffmpeg_gui()
+        if not ff:
+            self._mod_msg_dialog("VOXFORGE",
+                                 "ffmpegが見つかりません")
+            return
+        self._cut_stop_playback()
+        token = getattr(self, "_cut_play_token", 0)
+        n = len(self.cut_segments)
+        start_idx = max(0, min(start_idx, n - 1))
+        order = list(range(start_idx, n))
+        if self.cut_play_mode == "repeat":
+            order += list(range(0, start_idx))
+        segs = [dict(self.cut_segments[i]) for i in order]
+        self._cut_set_status("区間を順番に再生します…")
+
+        def work():
+            tmps = {}
+            workdir = os.path.join(BASE, "work", "_cut")
+            os.makedirs(workdir, exist_ok=True)
+            stamp = int(time.time() * 1000)
+            for pos, seg in enumerate(segs):
+                src = self._cut_audio_path(
+                    seg["path"], _cut_seg_track(seg)) \
+                    or seg["path"]
+                tmp = os.path.join(
+                    workdir, f"cut_seq_{stamp}_{pos}.wav")
+                try:
+                    r = subprocess.run(
+                        [ff, "-y", "-v", "error",
+                         "-ss", f"{seg['start']:.3f}",
+                         "-t", f"{seg['end'] - seg['start']:.3f}",
+                         "-i", src, "-ac", "2", "-ar", "44100",
+                         tmp],
+                        capture_output=True,
+                        creationflags=getattr(
+                            subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=300)
+                    if r.returncode == 0 and os.path.exists(tmp):
+                        tmps[pos] = tmp
+                except Exception:
+                    pass
+                if pos == 0:
+                    # 1区間目が用意できたらすぐ鳴らし始める
+                    self.after(0, lambda: self._cut_seq_begin(
+                        order, segs, tmps, token))
+            # 残りは再生中に用意が進む (tmps は共有 dict)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cut_seq_begin(self, order, segs, tmps, token):
+        if token != getattr(self, "_cut_play_token", 0):
+            return
+        self.cut_seq = {"order": order, "segs": segs,
+                        "tmps": tmps, "pos": 0, "token": token}
+        self._cut_seq_play_pos(0)
+
+    def _cut_seq_play_pos(self, pos):
+        seq = getattr(self, "cut_seq", None)
+        if not seq:
+            return
+        if pos >= len(seq["order"]):
+            if self.cut_play_mode == "repeat" and seq["order"]:
+                pos = 0
+            else:
+                self.cut_seq = None
+                self._cut_list_highlight(None)
+                self._cut_set_status("区間リストの再生が終わりました")
+                return
+        seq["pos"] = pos
+        idx = seq["order"][pos]
+        seg = seq["segs"][pos]
+        tmp = seq["tmps"].get(pos)
+        if not tmp or not os.path.exists(tmp):
+            # 用意が間に合っていない/失敗:少し待って再試行
+            seq["wait"] = seq.get("wait", 0) + 1
+            if seq["wait"] > 40:
+                seq["wait"] = 0
+                self._cut_seq_play_pos(pos + 1)
+                return
+            self.after(100, lambda: self._cut_seq_play_pos(pos))
+            return
+        seq["wait"] = 0
+        # 表示中のファイル/範囲を再生中の区間に合わせる
+        if seg["path"] in self.cut_files:
+            self.cut_cur = self.cut_files.index(seg["path"])
+            self.cut_track[seg["path"]] = _cut_seg_track(seg)
+            self._cut_files_refresh()
+            self.cut_sel = [seg["start"], seg["end"]]
+            self.cut_cursor = seg["start"]
+            self._cut_show_current()
+            self.cut_sel = [seg["start"], seg["end"]]
+            self.cut_cursor = seg["start"]
+            self._cut_sel_sync()
+            self._cut_wave_draw()
+        spans = [{"offset": 0.0, "path": seg["path"],
+                  "start": seg["start"], "end": seg["end"],
+                  "seg_index": idx}]
+        length = max(0.05, seg["end"] - seg["start"])
+        self._cut_list_highlight(idx)
+        self._cut_set_status(
+            f"区間 {idx + 1}/{len(self.cut_segments)} を再生中…")
+        if self._play_wav(tmp):
+            self._cut_play_begin(spans, length,
+                                 {"kind": "seq"})
+        else:
+            self._cut_seq_play_pos(pos + 1)
+
+    def _cut_seq_advance(self):
+        """順番再生で今の区間が終わったときに次へ進む。"""
+        seq = getattr(self, "cut_seq", None)
+        if not seq:
+            return False
+        gap = max(0.0, float(getattr(self, "cut_gap", 0.0)))
+        nxt = seq["pos"] + 1
+        if gap > 0.01 and nxt < len(seq["order"]):
+            self._cut_play_clear()
+            self.after(int(gap * 1000),
+                       lambda: self._cut_seq_play_pos(nxt))
+        else:
+            self._cut_seq_play_pos(nxt)
+        return True
+
     def _cut_preview_joined(self):
         if not self.cut_segments:
             self._cut_set_status("試聴する区間がありません")
@@ -8645,7 +10875,8 @@ class App(_Base):
             if i:
                 offset += self.cut_gap
             spans.append({"offset": offset, "path": s["path"],
-                          "start": s["start"], "end": s["end"]})
+                          "start": s["start"], "end": s["end"],
+                          "seg_index": i})
             offset += max(0.0, s["end"] - s["start"])
         total = offset
         self._cut_set_status("繋げた結果を作っています…")
@@ -9985,6 +12216,10 @@ class App(_Base):
             pass
 
     def _set_mode(self, key):
+        if key == "pitch":
+            # 音程ずらしも横長の別ウィンドウ (2026-12-14 Suzu 指示)。
+            self._open_pitch_editor()
+            return
         if key == "cut":
             # カット編集は横長の別ウィンドウ (2026-12-13 Suzu 指示)。
             # メイン側のモードは変えず、前の画面のまま開く。
@@ -10040,6 +12275,14 @@ class App(_Base):
         self._set_sep_stems(self.sep_stems)
         self._set_sep_engine(self.sep_engine)
         self._set_accomp_key_mode(self.accomp_key_mode)
+        self._set_sep_echo(self.sep_echo)
+        self._set_sep_backing(self.sep_backing)
+        _scb = getattr(self, "sep_clean_box", None)
+        if _scb is not None:
+            if self.mode == "separate":
+                _scb.pack(fill="x")
+            else:
+                _scb.pack_forget()
         if self.mode == "separate":
             self.fmt_note.configure(text="ボーカルと伴奏の2ファイルができます")
         elif self.mode == "zunda":
@@ -10177,6 +12420,21 @@ class App(_Base):
         for av, b in getattr(self, "accomp_key_buttons", {}).items():
             self._chip(b, av == self.accomp_key_mode)
 
+    def _set_sep_echo(self, v):
+        self.sep_echo = int(v) if int(v) in (0, 1, 2) else 0
+        self.settings["sep_echo"] = self.sep_echo
+        save_settings(self.settings)
+        for ev, b in getattr(self, "sep_echo_buttons", {}).items():
+            self._chip(b, ev == self.sep_echo)
+
+    def _set_sep_backing(self, v):
+        self.sep_backing = 1 if int(v) else 0
+        self.settings["sep_backing"] = self.sep_backing
+        save_settings(self.settings)
+        for bv, b in getattr(self,
+                             "sep_backing_buttons", {}).items():
+            self._chip(b, bv == self.sep_backing)
+
     def _set_vc_source(self, v):
         # 2026-11-27: 「① どっちを変換する？」は Suzu の指示で削除。
         # 変換対象は標準の「元の曲」(song) に固定する (設定/プリセット
@@ -10236,11 +12494,11 @@ class App(_Base):
                              if m["name"] == self.rvc_model), "")
                 if disp:
                     self.vc_title_label.configure(
-                        text=f"{disp}に歌わせる")
+                        text=f"{disp}の声に変換")
                     return
             label = next((lb for lb, p in self._ref_options()
                           if p == self.vc_ref_sel), "ずんだもん")
-            self.vc_title_label.configure(text=f"{label}に歌わせる")
+            self.vc_title_label.configure(text=f"{label}の声に変換")
         except Exception:
             pass
 
@@ -10656,6 +12914,8 @@ class App(_Base):
         """今の設定一式 (モード＋主な設定) をプリセット用に写す。"""
         return {"mode": self.mode, "format": self.fmt,
                 "accomp_key_mode": self.accomp_key_mode,
+                "sep_echo": self.sep_echo,
+                "sep_backing": self.sep_backing,
                 "vc_source": self.vc_source,
                 "vc_trim": self.vc_trim, "vc_steps": self.vc_steps,
                 "whisper": self.whisper,
@@ -10753,6 +13013,10 @@ class App(_Base):
             self._set_chime(bool(d["chime"]))
         if d.get("accomp_key_mode") in ("keep", "auto"):
             self._set_accomp_key_mode(d["accomp_key_mode"])
+        if d.get("sep_echo") in (0, 1, 2):
+            self._set_sep_echo(d["sep_echo"])
+        if d.get("sep_backing") in (0, 1):
+            self._set_sep_backing(d["sep_backing"])
         if d.get("format") in ("mp3", "wav", "flac"):
             self._set_fmt(d["format"])
         # 廃止したモード (ピアノ化など) を指す古いプリセットでも
@@ -10921,8 +13185,28 @@ class App(_Base):
                      f" Load +{len(files) - 1}",
                 text_color=GREEN)
 
+    def _update_video_out_visibility(self):
+        # 隠さずブラックアウト (動画入力の時だけ選べる)
+        path = getattr(self, "input_path", None) or ""
+        is_video = os.path.splitext(path)[1].lower() in (
+            ".mp4", ".mov", ".mkv", ".webm")
+        for v, b in getattr(self, "video_out_buttons",
+                            {}).items():
+            try:
+                if is_video:
+                    b.configure(state="normal")
+                    self._chip(b, v == self.video_out_mode)
+                else:
+                    b.configure(state="disabled",
+                                fg_color="#14181D",
+                                text_color="#4A5560",
+                                border_color="#232A32")
+            except Exception:
+                pass
+
     def _set_input(self, path):
         self.input_path = path
+        self._update_video_out_visibility()
         self.input_paths = [path]
         self.batch_queue = []
         self.batch_total = 0
@@ -11945,7 +14229,8 @@ class App(_Base):
                 return None
         overwrite = 0
         applio_logs = os.path.join(os.path.dirname(BASE), "rvc",
-                                   "Applio", "logs", name)
+                                   "Applio", "logs",
+                                   train_internal_id(name))
         if name in [m["name"] for m in scan_rvc_models()] \
                 or os.path.isdir(applio_logs):
             if not self._mod_confirm_dialog(
@@ -11990,7 +14275,9 @@ class App(_Base):
                "--sep-roformer-model",
                self.sep_roformer_model] + self._settings_args()
         if self.mode == "separate":
-            cmd += ["--stems", self.sep_stems]
+            cmd += ["--stems", self.sep_stems,
+                    "--sep-echo", str(self.sep_echo),
+                    "--sep-backing", str(self.sep_backing)]
         if self.mode == "zunda":
             if self.sing_engine == "rvc" and self._rvc_blocked():
                 return None
@@ -12871,6 +15158,13 @@ class App(_Base):
                         if self.mix_vocal and self.mix_accomp:
                             self._show_mixer()
                             self.after(400, self._mix_preview)
+                    if finished == "main" and \
+                            not self.job_error:
+                        # 動画入力なら、変換後音声を元の映像に
+                        # 付け直した動画も出力する
+                        self._maybe_video_output(
+                            self.input_path,
+                            list(self.job_done_paths))
                     if finished == "main":
                         if self.mode == "train" or (
                                 getattr(self, "_queue_current", None)
@@ -13022,6 +15316,117 @@ class App(_Base):
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
+
+    def _set_video_out_mode(self, v):
+        self.video_out_mode = v if v in (
+            "audio", "video", "both") else "both"
+        self.settings["video_out_mode"] = self.video_out_mode
+        save_settings(self.settings)
+        for ev, b in getattr(self, "video_out_buttons",
+                             {}).items():
+            try:
+                self._chip(b, ev == self.video_out_mode)
+            except Exception:
+                pass
+
+    def _maybe_video_output(self, src, done_paths):
+        if not src or not done_paths:
+            return
+        if getattr(self, "video_out_mode", "both") == "audio":
+            return
+        if os.path.splitext(src)[1].lower() not in (
+                ".mp4", ".mov", ".mkv", ".webm"):
+            return
+        audios = [p for p in done_paths
+                  if os.path.splitext(p)[1].lower() in
+                  (".wav", ".mp3", ".flac", ".m4a", ".ogg")
+                  and os.path.isfile(p)]
+        if not audios:
+            return
+        self.status_label.configure(
+            text="動画に音声を付け直しています…")
+
+        def work():
+            ff = self._ffmpeg_gui()
+            made = []
+            if ff:
+                for audio in audios:
+                    dst = os.path.splitext(audio)[0] + ".mp4"
+                    base, ext = os.path.splitext(dst)
+                    k = 2
+                    while os.path.exists(dst):
+                        dst = f"{base} ({k}){ext}"
+                        k += 1
+                    ok = False
+                    for vcodec in (["copy"],
+                                   ["libx264", "-preset",
+                                    "veryfast", "-crf", "20",
+                                    "-pix_fmt", "yuv420p"]):
+                        r = subprocess.run(
+                            [ff, "-y", "-v", "error",
+                             "-i", src, "-i", audio,
+                             "-map", "0:v:0", "-map", "1:a:0",
+                             "-c:v"] + vcodec +
+                            ["-c:a", "aac", "-b:a", "192k",
+                             "-shortest", "-movflags",
+                             "+faststart", dst],
+                            capture_output=True, text=True,
+                            errors="replace",
+                            creationflags=getattr(
+                                subprocess,
+                                "CREATE_NO_WINDOW", 0),
+                            timeout=1800)
+                        if r.returncode == 0 and \
+                                os.path.isfile(dst) and \
+                                os.path.getsize(dst) > 0:
+                            ok = True
+                            break
+                        try:
+                            with open(os.path.join(
+                                    BASE, "video_out.log"),
+                                    "a", encoding="utf-8") as lf:
+                                lf.write(
+                                    f"{src} + {audio} -> {dst} "
+                                    f"codec={vcodec[0]} "
+                                    f"rc={r.returncode}\n"
+                                    f"{(r.stderr or '')[-800:]}\n")
+                        except Exception:
+                            pass
+                        if os.path.exists(dst):
+                            try:
+                                os.remove(dst)
+                            except Exception:
+                                pass
+                    if ok:
+                        made.append(dst)
+
+            if made and getattr(
+                    self, "video_out_mode", "both") == "video":
+                for audio in audios:
+                    try:
+                        os.remove(audio)
+                    except Exception:
+                        pass
+
+            def done():
+                if made:
+                    cur = self.result_label.cget("text")
+                    self.result_label.configure(
+                        text=(cur + "\n" if cur else "できたよ：\n")
+                        + "\n".join(os.path.basename(m)
+                                     for m in made))
+                    self.status_label.configure(
+                        text="動画も出力しました")
+                    self._show_recent_outputs()
+                else:
+                    self.status_label.configure(
+                        text="動画出力に失敗しました"
+                             "（音声はできています）")
+            try:
+                self.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
 
     def _setup_mixer(self):
         vocal = accomp = None
